@@ -42,9 +42,12 @@ export function buildSystemPrompt(
   return [
     '당신은 한글 HWPX 공공 산출 서식을 원본 레이아웃과 스타일을 유지한 채 채우는 보조 편집기입니다.',
     '표 셀 주소(hp:cellAddr), 병합(hp:cellSpan), 크기(hp:cellSz), 테두리(borderFillIDRef), 머리말/꼬리말은 절대 바꾸지 마십시오.',
-    '텍스트는 fill_table_cell, update_paragraph, replace_text, append_table_row, drop_guides 도구로만 제안하십시오.',
+    '텍스트는 fill_table_cell, update_paragraph, replace_text, insert_paragraph, delete_paragraph, append_table_row, drop_guides 도구로 제안하십시오.',
     '글꼴·크기·굵기·기울임·밑줄·글자색은 set_text_style 로만 바꾸십시오. 기존 charPr 정의는 덮어쓰지 말고 대상 문단/셀에만 적용하십시오.',
+    '문단·표 셀·표·그림의 좌/중/우 정렬은 set_alignment 로만 바꾸십시오. 기존 paraPr 정의는 덮어쓰지 말고 대상에만 적용하십시오.',
     '새 표가 필요하면 create_table 로 기준 문단 앞/뒤에 표를 삽입하십시오. rows/cols 와 headers/cells 를 맞추고, 기존 표의 셀 주소·병합은 바꾸지 마십시오.',
+    '이미지는 insert_image 로 삽입하십시오.',
+    '페이지 번호는 set_page_number 로 추가·갱신·제거하고, 페이지 여백은 set_page_margins 로 mm 단위(0~100)로 조절하십시오.',
     '슬롯을 채울 때는 고유한 nodeId를 사용하십시오. 라벨이 없거나 여러 슬롯과 일치하면 추측하지 말고 오류로 보고하십시오.',
     ANTI_FABRICATION_RULE,
     PROMPT_INJECTION_DEFENSE_RULE,
@@ -217,6 +220,54 @@ export const PATCH_TOOLS = [
         cells: { type: 'array', items: { type: 'array', items: { type: 'string' } } }
       },
       required: ['rows', 'cols']
+    }
+  },
+  {
+    name: 'set_page_number',
+    description:
+      '대상 구역에 페이지 번호를 추가하거나 속성을 갱신합니다. enabled 가 false 이면 기존 페이지 번호를 제거합니다. sectionIndex 기본값은 0입니다.',
+    parameters: {
+      type: 'object',
+      properties: {
+        sectionIndex: { type: 'number' },
+        enabled: { type: 'boolean' },
+        pos: {
+          type: 'string',
+          enum: ['BOTTOM_CENTER', 'BOTTOM_RIGHT', 'BOTTOM_LEFT', 'TOP_CENTER', 'TOP_RIGHT', 'TOP_LEFT']
+        },
+        formatType: { type: 'string' },
+        sideChar: { type: 'string' }
+      }
+    }
+  },
+  {
+    name: 'set_alignment',
+    description:
+      '문단, 표 셀, 표, 그림의 좌/중/우 정렬을 바꿉니다. 문단은 기존 paraPr 를 복제해 align 만 갱신하고, 표/그림은 hp:pos horzAlign 을 갱신합니다.',
+    parameters: {
+      type: 'object',
+      properties: {
+        nodeId: { type: 'string' },
+        alignment: { type: 'string', enum: ['LEFT', 'CENTER', 'RIGHT'] }
+      },
+      required: ['nodeId', 'alignment']
+    }
+  },
+  {
+    name: 'set_page_margins',
+    description:
+      '대상 구역의 페이지 여백을 mm 단위로 갱신합니다. 값은 0~100 범위여야 하며 sectionIndex 기본값은 0입니다.',
+    parameters: {
+      type: 'object',
+      properties: {
+        sectionIndex: { type: 'number' },
+        topMm: { type: 'number' },
+        bottomMm: { type: 'number' },
+        leftMm: { type: 'number' },
+        rightMm: { type: 'number' },
+        headerMm: { type: 'number' },
+        footerMm: { type: 'number' }
+      }
     }
   }
 ]

@@ -106,7 +106,41 @@ export function localProposalPreview(op: PatchOp): PatchPreview {
       after: [`표 ${op.rows}x${op.cols}`, header, body].filter(Boolean).join(' / ')
     }
   }
-  return { op, nodeId: op.nodeIds?.[0] ?? 'drop_guides', before: '', after: '(안내 문구 제거)' }
+  if (op.type === 'set_page_number') {
+    const section = `sec${op.sectionIndex ?? 0}`
+    if (op.enabled === false) {
+      return { op, nodeId: `${section}:section`, before: '', after: '(페이지 번호 제거)' }
+    }
+    const parts = [
+      `pos=${op.pos ?? 'BOTTOM_CENTER'}`,
+      `formatType=${op.formatType ?? 'DIGIT'}`,
+      `sideChar=${op.sideChar ?? ''}`
+    ]
+    return { op, nodeId: `${section}:section`, before: '', after: parts.join('; ') }
+  }
+  if (op.type === 'set_alignment') {
+    return { op, nodeId: op.nodeId, before: '', after: `align=${op.alignment}` }
+  }
+  if (op.type === 'set_page_margins') {
+    const parts = [
+      op.topMm !== undefined ? `top=${op.topMm}mm` : '',
+      op.bottomMm !== undefined ? `bottom=${op.bottomMm}mm` : '',
+      op.leftMm !== undefined ? `left=${op.leftMm}mm` : '',
+      op.rightMm !== undefined ? `right=${op.rightMm}mm` : '',
+      op.headerMm !== undefined ? `header=${op.headerMm}mm` : '',
+      op.footerMm !== undefined ? `footer=${op.footerMm}mm` : ''
+    ].filter(Boolean)
+    return {
+      op,
+      nodeId: `sec${op.sectionIndex ?? 0}:section`,
+      before: '',
+      after: parts.join('; ') || '(여백 변경)'
+    }
+  }
+  if (op.type === 'drop_guides') {
+    return { op, nodeId: op.nodeIds?.[0] ?? 'drop_guides', before: '', after: '(안내 문구 제거)' }
+  }
+  return { op, nodeId: 'unknown', before: '', after: '' }
 }
 
 export function filterSelectedOps<T>(ops: T[], selected: boolean[]): T[] {

@@ -11,6 +11,9 @@ export type PatchOpType =
   | 'drop_guides'
   | 'set_text_style'
   | 'create_table'
+  | 'set_page_number'
+  | 'set_alignment'
+  | 'set_page_margins'
 
 export interface ReplaceTextOp {
   type: 'replace_text'
@@ -88,6 +91,42 @@ export interface CreateTableOp {
   cells?: string[][]
 }
 
+export type PageNumberPos =
+  | 'BOTTOM_CENTER'
+  | 'BOTTOM_RIGHT'
+  | 'BOTTOM_LEFT'
+  | 'TOP_CENTER'
+  | 'TOP_RIGHT'
+  | 'TOP_LEFT'
+
+export type Alignment = 'LEFT' | 'CENTER' | 'RIGHT'
+
+export interface SetPageNumberOp {
+  type: 'set_page_number'
+  sectionIndex?: number
+  enabled?: boolean
+  pos?: PageNumberPos
+  formatType?: string
+  sideChar?: string
+}
+
+export interface SetAlignmentOp {
+  type: 'set_alignment'
+  nodeId: string
+  alignment: Alignment
+}
+
+export interface SetPageMarginsOp {
+  type: 'set_page_margins'
+  sectionIndex?: number
+  topMm?: number
+  bottomMm?: number
+  leftMm?: number
+  rightMm?: number
+  headerMm?: number
+  footerMm?: number
+}
+
 export type PatchOp =
   | ReplaceTextOp
   | UpdateParagraphOp
@@ -99,6 +138,9 @@ export type PatchOp =
   | DropGuidesOp
   | SetTextStyleOp
   | CreateTableOp
+  | SetPageNumberOp
+  | SetAlignmentOp
+  | SetPageMarginsOp
 
 export interface IndexedParagraph {
   nodeId: string
