@@ -43,6 +43,8 @@ export function buildSystemPrompt(
     '당신은 한글 HWPX 공공 산출 서식을 원본 레이아웃과 스타일을 유지한 채 채우는 보조 편집기입니다.',
     '표 셀 주소(hp:cellAddr), 병합(hp:cellSpan), 크기(hp:cellSz), 테두리(borderFillIDRef), 머리말/꼬리말은 절대 바꾸지 마십시오.',
     '텍스트는 fill_table_cell, update_paragraph, replace_text, append_table_row, drop_guides 도구로만 제안하십시오.',
+    '글꼴·크기·굵기·기울임·밑줄·글자색은 set_text_style 로만 바꾸십시오. 기존 charPr 정의는 덮어쓰지 말고 대상 문단/셀에만 적용하십시오.',
+    '새 표가 필요하면 create_table 로 기준 문단 앞/뒤에 표를 삽입하십시오. rows/cols 와 headers/cells 를 맞추고, 기존 표의 셀 주소·병합은 바꾸지 마십시오.',
     '슬롯을 채울 때는 고유한 nodeId를 사용하십시오. 라벨이 없거나 여러 슬롯과 일치하면 추측하지 말고 오류로 보고하십시오.',
     ANTI_FABRICATION_RULE,
     PROMPT_INJECTION_DEFENSE_RULE,
@@ -179,6 +181,42 @@ export const PATCH_TOOLS = [
         nodeIds: { type: 'array', items: { type: 'string' } },
         mode: { type: 'string', enum: ['auto', 'explicit'] }
       }
+    }
+  },
+  {
+    name: 'set_text_style',
+    description:
+      '대상 문단 또는 표 셀의 글꼴/크기/굵기/기울임/밑줄/글자색을 변경합니다. 기존 charPr 는 복제 후 지정 속성만 수정하며 다른 문단 서식은 유지합니다.',
+    parameters: {
+      type: 'object',
+      properties: {
+        nodeId: { type: 'string' },
+        fontName: { type: 'string' },
+        fontSizePt: { type: 'number' },
+        bold: { type: 'boolean' },
+        italic: { type: 'boolean' },
+        underline: { type: 'boolean' },
+        textColor: { type: 'string' }
+      },
+      required: ['nodeId']
+    }
+  },
+  {
+    name: 'create_table',
+    description:
+      '기준 문단 앞/뒤에 새 표를 삽입합니다. headers 가 있으면 1행에 채우고 cells 는 그다음 행부터 채웁니다. targetNodeId 또는 anchorNodeId 를 사용합니다.',
+    parameters: {
+      type: 'object',
+      properties: {
+        targetNodeId: { type: 'string' },
+        anchorNodeId: { type: 'string' },
+        position: { type: 'string', enum: ['before', 'after'] },
+        rows: { type: 'number' },
+        cols: { type: 'number' },
+        headers: { type: 'array', items: { type: 'string' } },
+        cells: { type: 'array', items: { type: 'array', items: { type: 'string' } } }
+      },
+      required: ['rows', 'cols']
     }
   }
 ]

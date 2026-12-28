@@ -1,4 +1,4 @@
-import type { DocumentChange, PatchOp, PatchPreview } from '../types'
+import type { CreateTableOp, DocumentChange, PatchOp, PatchPreview, SetTextStyleOp } from '../types'
 import type { HwpxPackage } from './package'
 import {
   indexHwpxPackage,
@@ -42,6 +42,18 @@ import {
   paragraphIsEmptyRun,
   parseCharProperties
 } from './guides'
+import {
+  CharStyleError,
+  ensureStyledCharPr,
+  headerIdSet,
+  parseHeaderXml,
+  pickExistingId,
+  readCharStyle,
+  serializeHeaderXml,
+  summarizeCharStyle,
+  syncHeaderCounts,
+  validateTextStylePatch
+} from './char-style'
 import type { Document as XmlDocument, Element as XmlElement } from '@xmldom/xmldom'
 
 export class PatchError extends Error {
@@ -69,7 +81,14 @@ interface PatchBatch {
   pkg: HwpxPackage
   sessions: Map<string, SectionSession>
   targets: ResolvedTarget[]
+  headerDoc?: XmlDocument
+  headerDirty: boolean
 }
+
+const MAX_TABLE_ROWS = 50
+const MAX_TABLE_COLS = 20
+const DEFAULT_BODY_WIDTH = 42520
+const DEFAULT_ROW_HEIGHT = 1800
 
 function sectionIndexFromNodeId(nodeId: string): number {
   const m = /^sec(\d+)/.exec(nodeId)
@@ -86,12 +105,18 @@ function sectionPathFromNodeId(pkg: HwpxPackage, nodeId: string): string {
 export function normalizePatchOp(raw: PatchOp | Record<string, unknown>): PatchOp {
   const rec = raw as Record<string, unknown>
   const type = (typeof rec.type === 'string' ? rec.type : typeof rec.op === 'string' ? rec.op : '') as PatchOp['type']
-  return { ...(rec as object), type } as PatchOp
+  const next = { ...(rec as object), type } as PatchOp
+  if (next.type === 'create_table') {
+    if (!next.targetNodeId && next.anchorNodeId) next.targetNodeId = next.anchorNodeId
+    if (!next.position) next.position = 'after'
+  }
+  return next
 }
 
 function targetNodeId(op: PatchOp): string | null {
   if (op.type === 'insert_paragraph') return op.afterNodeId
   if (op.type === 'insert_image') return op.targetNodeId
+  if (op.type === 'create_table') return op.targetNodeId || op.anchorNodeId || null
   if (op.type === 'append_table_row') return op.tableId
   if (op.type === 'drop_guides') return op.nodeIds?.[0] ?? null
   if (op.type === 'fill_table_cell') return op.nodeId ?? null
@@ -134,6 +159,12 @@ function resolveFillNodeId(batch: PatchBatch, op: Extract<PatchOp, { type: 'fill
   }
 }
 
+function paragraphContainingTable(table: XmlElement): XmlElement {
+  const para = ancestor(table, 'p')
+  if (!para) throw new PatchError('표를 포함한 문단을 찾을 수 없습니다.')
+  return para
+}
+
 function resolveTarget(batch: PatchBatch, nodeId: string): ResolvedTarget {
   const sectionPath = sectionPathFromNodeId(batch.pkg, nodeId)
   const session = sessionFor(batch, sectionPath)
@@ -147,6 +178,20 @@ function resolveTarget(batch: PatchBatch, nodeId: string): ResolvedTarget {
     throw new PatchError(`요청한 nodeId가 문서에 없거나 형식이 올바르지 않습니다: ${nodeId}`)
   }
   return { nodeId, sectionPath, para: wrapResolve(() => resolveParagraphInDoc(session.doc, sectionPath, nodeId)) }
+}
+
+function resolveCreateTableAnchor(batch: PatchBatch, nodeId: string): ResolvedTarget {
+  const target = resolveTarget(batch, nodeId)
+  if (target.para) return target
+  if (target.table) {
+    return { ...target, para: paragraphContainingTable(target.table) }
+  }
+  if (target.cell) {
+    const table = ancestor(target.cell, 'tbl')
+    if (!table) throw new PatchError(`셀의 표를 찾을 수 없습니다: ${nodeId}`)
+    return { ...target, para: paragraphContainingTable(table), table }
+  }
+  throw new PatchError(`표 삽입 기준 문단을 찾을 수 없습니다: ${nodeId}`)
 }
 
 function resolveOpTarget(batch: PatchBatch, op: PatchOp): ResolvedTarget {
@@ -166,11 +211,12 @@ function resolveOpTarget(batch: PatchBatch, op: PatchOp): ResolvedTarget {
   }
   const nodeId = targetNodeId(op)
   if (!nodeId) throw new PatchError('패치 대상 nodeId가 없습니다.')
+  if (op.type === 'create_table') return resolveCreateTableAnchor(batch, nodeId)
   return resolveTarget(batch, nodeId)
 }
 
 function openBatch(pkg: HwpxPackage, ops: PatchOp[]): PatchBatch {
-  const batch: PatchBatch = { pkg, sessions: new Map(), targets: [] }
+  const batch: PatchBatch = { pkg, sessions: new Map(), targets: [], headerDirty: false }
   for (const op of ops) {
     const nodeId = targetNodeId(op)
     if (nodeId && /^sec\d+/.test(nodeId)) sessionFor(batch, sectionPathFromNodeId(pkg, nodeId))
@@ -180,11 +226,34 @@ function openBatch(pkg: HwpxPackage, ops: PatchOp[]): PatchBatch {
   return batch
 }
 
+function headerDocFor(batch: PatchBatch): XmlDocument {
+  if (batch.headerDoc) return batch.headerDoc
+  const header = batch.pkg.get('Contents/header.xml')
+  if (!header) throw new PatchError('Contents/header.xml 이 없습니다.')
+  try {
+    batch.headerDoc = parseHeaderXml(header.data.toString('utf8'))
+  } catch (error) {
+    throw error instanceof PatchError ? error : new PatchError(error instanceof Error ? error.message : String(error))
+  }
+  return batch.headerDoc
+}
+
+function liveHeaderXml(batch: PatchBatch): string {
+  if (batch.headerDoc) return serializeHeaderXml(batch.headerDoc)
+  const header = batch.pkg.get('Contents/header.xml')
+  return header ? header.data.toString('utf8') : ''
+}
+
 function flushBatch(batch: PatchBatch): void {
   for (const session of batch.sessions.values()) {
     if (!session.dirty) continue
     batch.pkg.setData(session.path, serializeXml(session.doc))
     session.dirty = false
+  }
+  if (batch.headerDirty && batch.headerDoc) {
+    syncHeaderCounts(batch.headerDoc)
+    batch.pkg.setData('Contents/header.xml', serializeHeaderXml(batch.headerDoc))
+    batch.headerDirty = false
   }
 }
 
@@ -374,7 +443,8 @@ function currentTargetText(target: ResolvedTarget): string {
   throw new PatchError(`대상 노드를 찾을 수 없습니다: ${target.nodeId}`)
 }
 
-function headerStyles(pkg: HwpxPackage) {
+function headerStyles(pkg: HwpxPackage, batch?: PatchBatch) {
+  if (batch) return parseCharProperties(liveHeaderXml(batch))
   const header = pkg.get('Contents/header.xml')
   return parseCharProperties(header ? header.data.toString('utf8') : '')
 }
@@ -437,8 +507,8 @@ function inheritEmptyCellStyles(cell: XmlElement): void {
   }
 }
 
-function normalizeGuideStyles(pkg: HwpxPackage, para: XmlElement, previousText: string): void {
-  const styles = headerStyles(pkg)
+function normalizeGuideStyles(batch: PatchBatch, para: XmlElement, previousText: string): void {
+  const styles = headerStyles(batch.pkg, batch)
   const previousWasGuide = isGuideText(previousText)
   const hasGuideRun = directRuns(para).some((run) => {
     const style = styles.get(attr(run, 'charPrIDRef'))
@@ -483,7 +553,295 @@ function previewResolvedOp(batch: PatchBatch, op: PatchOp, target: ResolvedTarge
   if (op.type === 'insert_image') {
     return { op, nodeId: op.targetNodeId, before: '', after: op.caption ?? '[이미지]' }
   }
+  if (op.type === 'set_text_style') {
+    return previewSetTextStyle(batch, target, op)
+  }
+  if (op.type === 'create_table') {
+    return previewCreateTable(target, op)
+  }
   throw new PatchError('지원하지 않는 패치입니다.')
+}
+
+function wrapStyleError<T>(fn: () => T): T {
+  try {
+    return fn()
+  } catch (error) {
+    if (error instanceof CharStyleError) throw new PatchError(error.message)
+    throw error
+  }
+}
+
+function styleTargetParagraphs(target: ResolvedTarget): XmlElement[] {
+  if (target.cell) {
+    const paras = cellDirectParagraphs(target.cell)
+    if (paras.length === 0) throw new PatchError(`셀에 문단이 없습니다: ${target.nodeId}`)
+    return paras
+  }
+  if (target.para) return [target.para]
+  throw new PatchError(`서식 대상 문단/셀을 찾을 수 없습니다: ${target.nodeId}`)
+}
+
+function firstRunCharPrId(paras: XmlElement[]): string {
+  for (const para of paras) {
+    const run = directRuns(para)[0]
+    if (run) return attr(run, 'charPrIDRef', '0')
+  }
+  return '0'
+}
+
+function previewSetTextStyle(batch: PatchBatch, target: ResolvedTarget, op: SetTextStyleOp): PatchPreview {
+  const patch = wrapStyleError(() => validateTextStylePatch(op))
+  const header = headerDocFor(batch)
+  const paras = styleTargetParagraphs(target)
+  const beforeStyle = wrapStyleError(() => readCharStyle(header, firstRunCharPrId(paras)))
+  const afterStyle = {
+    ...beforeStyle,
+    fontName: patch.fontName ?? beforeStyle.fontName,
+    fontSizePt: patch.fontSizePt ?? beforeStyle.fontSizePt,
+    bold: patch.bold ?? beforeStyle.bold,
+    italic: patch.italic ?? beforeStyle.italic,
+    underline: patch.underline ?? beforeStyle.underline,
+    textColor: patch.textColor ?? beforeStyle.textColor
+  }
+  return {
+    op,
+    nodeId: op.nodeId,
+    before: summarizeCharStyle(beforeStyle),
+    after: summarizeCharStyle(afterStyle)
+  }
+}
+
+function applySetTextStyle(batch: PatchBatch, target: ResolvedTarget, op: SetTextStyleOp): DocumentChange {
+  const patch = wrapStyleError(() => validateTextStylePatch(op))
+  const header = headerDocFor(batch)
+  const headerBefore = serializeHeaderXml(header)
+  const paras = styleTargetParagraphs(target)
+  const before = wrapStyleError(() => summarizeCharStyle(readCharStyle(header, firstRunCharPrId(paras))))
+  const cache = new Map<string, string>()
+
+  for (const para of paras) {
+    const runs = directRuns(para)
+    if (runs.length === 0) throw new PatchError(`문단에 hp:run이 없습니다: ${target.nodeId}`)
+    for (const run of runs) {
+      const sourceId = attr(run, 'charPrIDRef', '0')
+      let nextId = cache.get(sourceId)
+      if (!nextId) {
+        const ensured = wrapStyleError(() => ensureStyledCharPr(header, sourceId, patch))
+        nextId = ensured.id
+        cache.set(sourceId, nextId)
+      }
+      run.setAttribute('charPrIDRef', nextId)
+    }
+    stripLineseg(para)
+  }
+  if (serializeHeaderXml(header) !== headerBefore) batch.headerDirty = true
+
+  const after = wrapStyleError(() => summarizeCharStyle(readCharStyle(header, firstRunCharPrId(paras))))
+  return { nodeId: op.nodeId, kind: 'modified', before, after }
+}
+
+function requirePositiveInt(value: unknown, label: string, max: number): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    throw new PatchError(`${label} 는 1 이상의 정수여야 합니다: ${String(value)}`)
+  }
+  if (value > max) throw new PatchError(`${label} 는 ${max} 이하여야 합니다: ${value}`)
+  return value
+}
+
+function validateCreateTableOp(op: CreateTableOp): { rows: number; cols: number; position: 'before' | 'after'; headers: string[]; cells: string[][] } {
+  const rows = requirePositiveInt(op.rows, 'rows', MAX_TABLE_ROWS)
+  const cols = requirePositiveInt(op.cols, 'cols', MAX_TABLE_COLS)
+  if (rows * cols > 400) throw new PatchError(`표 셀 수가 너무 많습니다: ${rows}x${cols}`)
+  const position = op.position ?? 'after'
+  if (position !== 'before' && position !== 'after') {
+    throw new PatchError(`position 은 before 또는 after 여야 합니다: ${String(op.position)}`)
+  }
+  const headers = op.headers ?? []
+  if (op.headers) {
+    if (!Array.isArray(op.headers) || op.headers.length !== cols) {
+      throw new PatchError(`headers 길이는 cols(${cols})와 같아야 합니다.`)
+    }
+  }
+  const cells = op.cells ?? []
+  if (op.cells) {
+    if (!Array.isArray(op.cells)) throw new PatchError('cells 는 2차원 배열이어야 합니다.')
+    const maxDataRows = headers.length > 0 ? rows - 1 : rows
+    if (cells.length > maxDataRows) {
+      throw new PatchError(`cells 행 수가 표 크기를 초과합니다. 허용 ${maxDataRows}행, 입력 ${cells.length}행.`)
+    }
+    for (const [i, row] of cells.entries()) {
+      if (!Array.isArray(row) || row.length !== cols) {
+        throw new PatchError(`cells[${i}] 길이는 cols(${cols})와 같아야 합니다.`)
+      }
+    }
+  }
+  return { rows, cols, position, headers, cells }
+}
+
+function tablePreviewText(op: CreateTableOp): string {
+  const { rows, cols, headers, cells } = validateCreateTableOp(op)
+  const lines: string[] = [`표 ${rows}x${cols}`]
+  if (headers.length) lines.push(headers.map((h) => sanitizeXmlText(h)).join(' | '))
+  for (const row of cells) lines.push(row.map((c) => sanitizeXmlText(c)).join(' | '))
+  return lines.join(' / ')
+}
+
+function previewCreateTable(target: ResolvedTarget, op: CreateTableOp): PatchPreview {
+  if (!target.para) throw new PatchError(`표 삽입 기준 문단을 찾을 수 없습니다: ${op.targetNodeId}`)
+  return {
+    op,
+    nodeId: op.targetNodeId,
+    before: paragraphDirectText(target.para),
+    after: tablePreviewText(op)
+  }
+}
+
+function bodyAvailableWidth(doc: XmlDocument): number {
+  const pagePr = descendants(doc, 'pagePr')[0]
+  const margin = pagePr ? childElements(pagePr, 'margin')[0] : null
+  if (pagePr && margin) {
+    const width = Number(attr(pagePr, 'width', '0'))
+    const left = Number(attr(margin, 'left', '0'))
+    const right = Number(attr(margin, 'right', '0'))
+    const available = width - left - right
+    if (Number.isFinite(available) && available > 0) return available
+  }
+  for (const tbl of descendants(doc, 'tbl')) {
+    const sz = childElements(tbl, 'sz')[0]
+    const width = Number(sz ? attr(sz, 'width', '0') : '0')
+    if (Number.isFinite(width) && width > 0) return width
+  }
+  return DEFAULT_BODY_WIDTH
+}
+
+function distributeWidths(total: number, cols: number): number[] {
+  const base = Math.floor(total / cols)
+  const widths = Array.from({ length: cols }, () => Math.max(1, base))
+  let used = widths.reduce((sum, w) => sum + w, 0)
+  let i = cols - 1
+  while (used < total && i >= 0) {
+    widths[i] += 1
+    used += 1
+    i -= 1
+  }
+  return widths
+}
+
+function nextTableIdentity(batch: PatchBatch): string {
+  const used = new Set<number>()
+  for (const section of batch.pkg.sectionPaths()) {
+    const xml = liveSectionXml(batch, section)
+    for (const m of xml.matchAll(/\bid="(\d+)"/g)) used.add(Number(m[1]))
+  }
+  let n = 1
+  while (used.has(n)) n += 1
+  return String(n)
+}
+
+function cellTextAt(row: number, col: number, headers: string[], cells: string[][]): string {
+  if (headers.length > 0 && row === 0) return headers[col] ?? ''
+  const dataRow = headers.length > 0 ? row - 1 : row
+  return cells[dataRow]?.[col] ?? ''
+}
+
+function buildTableXml(opts: {
+  tableId: string
+  rows: number
+  cols: number
+  widths: number[]
+  headers: string[]
+  cells: string[][]
+  borderFillIDRef: string
+  charPrIDRef: string
+  paraPrIDRef: string
+  styleIDRef: string
+  nextParaId: () => string
+  nextSubListId: () => string
+}): string {
+  const totalWidth = opts.widths.reduce((sum, w) => sum + w, 0)
+  const totalHeight = opts.rows * DEFAULT_ROW_HEIGHT
+  const rowsXml: string[] = []
+  for (let r = 0; r < opts.rows; r++) {
+    const cellsXml: string[] = []
+    for (let c = 0; c < opts.cols; c++) {
+      const text = escapeXml(sanitizeXmlText(cellTextAt(r, c, opts.headers, opts.cells)).replaceAll('\n', ' '))
+      const header = opts.headers.length > 0 && r === 0 ? '1' : '0'
+      cellsXml.push(
+        `<hp:tc name="" header="${header}" hasMargin="0" protect="0" editable="0" dirty="0" borderFillIDRef="${opts.borderFillIDRef}"><hp:subList id="${opts.nextSubListId()}" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="CENTER" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0"><hp:p id="${opts.nextParaId()}" paraPrIDRef="${opts.paraPrIDRef}" styleIDRef="${opts.styleIDRef}" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="${opts.charPrIDRef}"><hp:t>${text}</hp:t></hp:run></hp:p></hp:subList><hp:cellAddr colAddr="${c}" rowAddr="${r}"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="${opts.widths[c]}" height="${DEFAULT_ROW_HEIGHT}"/><hp:cellMargin left="140" right="140" top="140" bottom="140"/></hp:tc>`
+      )
+    }
+    rowsXml.push(`<hp:tr>${cellsXml.join('')}</hp:tr>`)
+  }
+  return `<hp:tbl id="${opts.tableId}" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="1" rowCnt="${opts.rows}" colCnt="${opts.cols}" cellSpacing="0" borderFillIDRef="${opts.borderFillIDRef}" noAdjust="0"><hp:sz width="${totalWidth}" widthRelTo="ABSOLUTE" height="${totalHeight}" heightRelTo="ABSOLUTE" protect="0"/><hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/><hp:outMargin left="0" right="0" top="0" bottom="0"/><hp:inMargin left="140" right="140" top="140" bottom="140"/>${rowsXml.join('')}</hp:tbl>`
+}
+
+function applyCreateTable(batch: PatchBatch, target: ResolvedTarget, op: CreateTableOp): DocumentChange {
+  if (!target.para) throw new PatchError(`표 삽입 기준 문단을 찾을 수 없습니다: ${op.targetNodeId}`)
+  const anchorPara = target.para
+  const spec = validateCreateTableOp(op)
+  const header = headerDocFor(batch)
+  const session = sessionFor(batch, target.sectionPath)
+  const borderIds = wrapStyleError(() => headerIdSet(header, 'borderFill'))
+  const charIds = wrapStyleError(() => headerIdSet(header, 'charPr'))
+  const paraIds = wrapStyleError(() => headerIdSet(header, 'paraPr'))
+  const styleIds = wrapStyleError(() => headerIdSet(header, 'style'))
+  const existingTable = descendants(session.doc, 'tbl')[0]
+  const preferredBorder = existingTable ? attr(existingTable, 'borderFillIDRef') : attr(anchorPara, 'paraPrIDRef')
+  const borderFillIDRef = wrapStyleError(() => pickExistingId(preferredBorder, borderIds, 'borderFill'))
+  const firstRun = directRuns(anchorPara)[0]
+  const charPrIDRef = wrapStyleError(() => pickExistingId(firstRun ? attr(firstRun, 'charPrIDRef') : '0', charIds, 'charPr'))
+  const paraPrIDRef = wrapStyleError(() => pickExistingId(attr(anchorPara, 'paraPrIDRef', '0'), paraIds, 'paraPr'))
+  const styleIDRef = wrapStyleError(() => pickExistingId(attr(anchorPara, 'styleIDRef', '0'), styleIds, 'style'))
+
+  const widths = distributeWidths(bodyAvailableWidth(session.doc), spec.cols)
+  let paraSeq = Number(nextParaId(session.doc))
+  const usedSub = new Set<string>()
+  for (const sub of descendants(session.doc, 'subList')) {
+    const id = attr(sub, 'id')
+    if (id) usedSub.add(id)
+  }
+  let subSeq = 1
+  const tableXml = buildTableXml({
+    tableId: nextTableIdentity(batch),
+    rows: spec.rows,
+    cols: spec.cols,
+    widths,
+    headers: spec.headers,
+    cells: spec.cells,
+    borderFillIDRef,
+    charPrIDRef,
+    paraPrIDRef,
+    styleIDRef,
+    nextParaId: () => String(paraSeq++),
+    nextSubListId: () => {
+      while (usedSub.has(String(subSeq))) subSeq += 1
+      const id = String(subSeq)
+      usedSub.add(id)
+      subSeq += 1
+      return id
+    }
+  })
+
+  const paraId = String(paraSeq++)
+  const xmlPara = `<hp:p id="${paraId}" paraPrIDRef="${paraPrIDRef}" styleIDRef="${styleIDRef}" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="${charPrIDRef}">${tableXml}<hp:t/></hp:run></hp:p>`
+  const holder = parseXml(
+    `<root xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core">${xmlPara}</root>`
+  )
+  const newPara = holder.documentElement?.firstChild
+  if (!isElement(newPara)) throw new PatchError('표 문단 XML 생성에 실패했습니다.')
+  const parent = anchorPara.parentNode
+  if (!parent) throw new PatchError('기준 문단 부모를 찾을 수 없습니다.')
+  if (spec.position === 'before') parent.insertBefore(newPara, anchorPara)
+  else if (anchorPara.nextSibling) parent.insertBefore(newPara, anchorPara.nextSibling)
+  else parent.appendChild(newPara)
+
+  const ordinal = descendants(session.doc, 'p').findIndex((p) => p === newPara)
+  return {
+    nodeId: `sec${sectionIndexFromNodeId(op.targetNodeId)}:pord:${Math.max(0, ordinal)}`,
+    kind: 'added',
+    before: '',
+    after: tablePreviewText(op)
+  }
 }
 
 function applyReplaceText(target: ResolvedTarget, op: Extract<PatchOp, { type: 'replace_text' }>): DocumentChange {
@@ -505,7 +863,7 @@ function applyUpdateParagraph(batch: PatchBatch, target: ResolvedTarget, op: Ext
   if (!target.para) throw new PatchError(`문단을 찾을 수 없습니다: ${op.nodeId}`)
   const before = paragraphDirectText(target.para)
   writeDirectText(target.para, op.newText)
-  normalizeGuideStyles(batch.pkg, target.para, before)
+  normalizeGuideStyles(batch, target.para, before)
   return { nodeId: op.nodeId, kind: 'modified', before, after: paragraphDirectText(target.para) }
 }
 
@@ -521,7 +879,7 @@ function applyFillTableCell(batch: PatchBatch, target: ResolvedTarget, op: Extra
   const paras = cellDirectParagraphs(cell)
   if (paras.length === 0) throw new PatchError(`셀에 문단이 없습니다: ${target.nodeId}`)
   writeDirectText(paras[0], op.newText)
-  normalizeGuideStyles(batch.pkg, paras[0], before)
+  normalizeGuideStyles(batch, paras[0], before)
   for (const extra of paras.slice(1)) {
     clearParagraphText(extra)
     extra.parentNode?.removeChild(extra)
@@ -691,7 +1049,7 @@ function applyDropGuides(batch: PatchBatch, op: Extract<PatchOp, { type: 'drop_g
     throw new PatchError('explicit 모드에서는 nodeIds가 필요합니다.')
   }
   const targets = mode === 'explicit' ? new Set(op.nodeIds) : op.nodeIds?.length ? new Set(op.nodeIds) : null
-  const styles = headerStyles(batch.pkg)
+  const styles = headerStyles(batch.pkg, batch)
   const removed: string[] = []
 
   for (const sectionPath of batch.pkg.sectionPaths()) {
@@ -818,6 +1176,8 @@ function applyResolvedOp(batch: PatchBatch, op: PatchOp, target: ResolvedTarget)
   else if (op.type === 'insert_image') change = applyInsertImage(batch, target, op)
   else if (op.type === 'append_table_row') change = applyAppendTableRow(batch, target, op)
   else if (op.type === 'drop_guides') change = applyDropGuides(batch, op)
+  else if (op.type === 'set_text_style') change = applySetTextStyle(batch, target, op)
+  else if (op.type === 'create_table') change = applyCreateTable(batch, target, op)
   else throw new PatchError(`지원하지 않는 패치입니다: ${(op as PatchOp).type}`)
   session.dirty = true
   return change

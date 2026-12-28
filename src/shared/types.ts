@@ -9,6 +9,8 @@ export type PatchOpType =
   | 'insert_image'
   | 'append_table_row'
   | 'drop_guides'
+  | 'set_text_style'
+  | 'create_table'
 
 export interface ReplaceTextOp {
   type: 'replace_text'
@@ -64,6 +66,28 @@ export interface DropGuidesOp {
   mode?: 'auto' | 'explicit'
 }
 
+export interface SetTextStyleOp {
+  type: 'set_text_style'
+  nodeId: string
+  fontName?: string
+  fontSizePt?: number
+  bold?: boolean
+  italic?: boolean
+  underline?: boolean
+  textColor?: string
+}
+
+export interface CreateTableOp {
+  type: 'create_table'
+  targetNodeId: string
+  anchorNodeId?: string
+  position?: 'before' | 'after'
+  rows: number
+  cols: number
+  headers?: string[]
+  cells?: string[][]
+}
+
 export type PatchOp =
   | ReplaceTextOp
   | UpdateParagraphOp
@@ -73,6 +97,8 @@ export type PatchOp =
   | InsertImageOp
   | AppendTableRowOp
   | DropGuidesOp
+  | SetTextStyleOp
+  | CreateTableOp
 
 export interface IndexedParagraph {
   nodeId: string
