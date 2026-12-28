@@ -85,6 +85,27 @@ export function localProposalPreview(op: PatchOp): PatchPreview {
   if (op.type === 'append_table_row') {
     return { op, nodeId: op.tableId, before: '', after: op.cells.join(' | ') }
   }
+  if (op.type === 'set_text_style') {
+    const parts = [
+      op.fontName ? `font=${op.fontName}` : '',
+      op.fontSizePt !== undefined ? `size=${op.fontSizePt}pt` : '',
+      op.bold !== undefined ? `bold=${op.bold}` : '',
+      op.italic !== undefined ? `italic=${op.italic}` : '',
+      op.underline !== undefined ? `underline=${op.underline}` : '',
+      op.textColor ? `color=${op.textColor}` : ''
+    ].filter(Boolean)
+    return { op, nodeId: op.nodeId, before: '', after: parts.join('; ') || '(서식 변경)' }
+  }
+  if (op.type === 'create_table') {
+    const header = op.headers?.length ? op.headers.join(' | ') : ''
+    const body = (op.cells ?? []).map((row) => row.join(' | ')).join(' / ')
+    return {
+      op,
+      nodeId: op.targetNodeId || op.anchorNodeId || 'create_table',
+      before: '',
+      after: [`표 ${op.rows}x${op.cols}`, header, body].filter(Boolean).join(' / ')
+    }
+  }
   return { op, nodeId: op.nodeIds?.[0] ?? 'drop_guides', before: '', after: '(안내 문구 제거)' }
 }
 
