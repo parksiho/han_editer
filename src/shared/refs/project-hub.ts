@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, rmSyn
 import { basename, extname, join } from 'node:path'
 import type { ProjectMeta, ReferenceFileMeta, ReferenceImageMeta } from '../types'
 import { extractTextFromFile } from './extract-text'
+import { assertSafeProjectId } from './path-guard'
 
 function nowIso(): string {
   return new Date().toISOString()
@@ -20,7 +21,7 @@ export class ProjectHub {
   }
 
   private projectDir(projectId: string): string {
-    return join(this.rootDir, projectId)
+    return join(this.rootDir, assertSafeProjectId(projectId))
   }
 
   private metaPath(projectId: string): string {
@@ -30,11 +31,18 @@ export class ProjectHub {
   listProjects(): ProjectMeta[] {
     if (!existsSync(this.rootDir)) return []
     return readdirSync(this.rootDir)
-      .map((id) => this.load(id))
+      .map((id) => {
+        try {
+          return this.load(id)
+        } catch {
+          return null
+        }
+      })
       .filter((p): p is ProjectMeta => !!p)
   }
 
   load(projectId: string): ProjectMeta | null {
+    assertSafeProjectId(projectId)
     const path = this.metaPath(projectId)
     if (!existsSync(path)) return null
     return JSON.parse(readFileSync(path, 'utf8')) as ProjectMeta
@@ -133,7 +141,24 @@ export class ProjectHub {
     return meta
   }
 
+  registeredPaths(projectId?: string): string[] {
+    const projects = projectId ? [this.load(projectId)].filter((p): p is ProjectMeta => !!p) : this.listProjects()
+    return projects.flatMap((p) => [...p.files.flatMap((f) => [f.sourcePath, f.textPath]), ...p.images.map((i) => i.filePath)])
+  }
+
+  readImage(projectId: string, imageId: string): { base64: string; mimeType: string; name: string } {
+    const project = this.require(projectId)
+    const image = project.images.find((i) => i.id === imageId)
+    if (!image) throw new Error('이미지를 찾을 수 없습니다.')
+    return {
+      base64: readFileSync(image.filePath).toString('base64'),
+      mimeType: image.mimeType,
+      name: image.name
+    }
+  }
+
   private require(projectId: string): ProjectMeta {
+    assertSafeProjectId(projectId)
     const project = this.load(projectId)
     if (!project) throw new Error(`프로젝트를 찾을 수 없습니다: ${projectId}`)
     return project

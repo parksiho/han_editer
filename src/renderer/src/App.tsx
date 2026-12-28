@@ -43,6 +43,8 @@ export default function App() {
   const [keys, setKeys] = useState<Record<string, string>>({})
   const [ollamaModels, setOllamaModels] = useState<string[]>([])
   const [status, setStatus] = useState('문서를 열어 주세요.')
+  const [targetNodeId, setTargetNodeId] = useState('')
+  const streamedOpsRef = useRef<PatchOp[]>([])
 
   const currentSvg = svgs[page] ?? ''
 
@@ -53,7 +55,7 @@ export default function App() {
 
   useEffect(() => {
     const off = window.hanEditor.onAiChunk((chunk) => {
-      const c = chunk as { type: string; text?: string; error?: string }
+      const c = chunk as { type: string; text?: string; error?: string; toolName?: string; toolArgs?: Record<string, unknown> }
       if (c.type === 'text' && c.text) {
         setChat((prev) => {
           const next = [...prev]
@@ -62,6 +64,11 @@ export default function App() {
           else next.push({ role: 'assistant', content: c.text ?? '' })
           return next
         })
+      }
+      if (c.type === 'tool' && c.toolName) {
+        const op = { type: c.toolName, ...(c.toolArgs ?? {}) } as PatchOp
+        streamedOpsRef.current = [...streamedOpsRef.current, op]
+        setProposal({ ops: streamedOpsRef.current, raw: c.toolName })
       }
       if (c.type === 'error') setStatus(c.error ?? 'AI 오류')
     })
@@ -138,6 +145,7 @@ export default function App() {
     setDraft('')
     setChat((prev) => [...prev, { role: 'user', content: userText }, { role: 'assistant', content: '' }])
     setStreaming(true)
+    streamedOpsRef.current = []
     try {
       await window.hanEditor.chat({
         projectId: project?.id,
@@ -145,8 +153,9 @@ export default function App() {
       })
       setChat((prev) => {
         const last = prev[prev.length - 1]
-        const ops = extractPatchOpsFromText(last?.content ?? '') as unknown as PatchOp[]
-        if (ops.length) setProposal({ ops, raw: last.content })
+        const textOps = extractPatchOpsFromText(last?.content ?? '') as unknown as PatchOp[]
+        const ops = streamedOpsRef.current.length ? streamedOpsRef.current : textOps
+        if (ops.length) setProposal({ ops, raw: last?.content ?? '' })
         return prev
       })
     } finally {
@@ -182,14 +191,14 @@ export default function App() {
 
   async function capture() {
     const perm = await window.hanEditor.capturePermission()
-    if (perm.needsPermission) {
+    if (perm.status === 'denied' || perm.status === 'restricted') {
       setPermGuide(perm.guide)
       setPermOpen(true)
       return
     }
     const result = await window.hanEditor.captureScreen()
     if (!result.ok) {
-      if (result.permission?.needsPermission) {
+      if (result.permission?.needsPermission || result.permission?.status === 'denied' || result.permission?.status === 'restricted') {
         setPermGuide(result.permission.guide)
         setPermOpen(true)
       }
@@ -217,14 +226,33 @@ export default function App() {
   }
 
   async function insertImage(imageId: string) {
-    if (!project || !index) return
-    const image = project.images.find((i) => i.id === imageId)
-    if (!image) return
-    const target = index.paragraphs.find((p) => !p.inHeaderFooter && !p.cellNodeId) ?? index.paragraphs[0]
-    if (!target) return
-    const bytes = await fetch(`file://${image.filePath}`).then((r) => r.arrayBuffer()).catch(() => null)
-    void bytes
-    setStatus('이미지 삽입은 메인 프로세스 저장 경로의 파일을 사용합니다. 채팅에서 insert_image 제안을 적용하세요.')
+    if (!project || !index || !doc || doc.kind !== 'hwpx') {
+      setStatus('이미지를 넣으려면 편집 가능한 .hwpx 문서를 먼저 여십시오.')
+      return
+    }
+    const image = await window.hanEditor.readProjectImage(project.id, imageId)
+    const fallback = index.formSlots[0]?.targetNodeId ?? index.paragraphs.find((p) => !p.inHeaderFooter)?.nodeId
+    const nodeId = targetNodeId || fallback
+    if (!nodeId) {
+      setStatus('이미지를 넣을 대상 노드를 선택하십시오.')
+      return
+    }
+    const res = await window.hanEditor.applyOps([
+      {
+        type: 'insert_image',
+        targetNodeId: nodeId,
+        imageDataBase64: image.base64,
+        mimeType: image.mimeType,
+        caption: image.name
+      }
+    ])
+    setIndex(res.index)
+    setUndoCount(res.undoCount)
+    setRedoCount(res.redoCount)
+    setDirty(true)
+    await refreshViewer(res.bytesBase64)
+    syncDiff([...(changes ?? []), ...res.changes])
+    setStatus(`${image.name} 이미지를 ${nodeId} 에 삽입했습니다.`)
   }
 
   const highlights = useMemo(() => {
@@ -323,6 +351,17 @@ export default function App() {
                 <button onClick={() => void pickImage()}>이미지 파일</button>
                 <button onClick={() => void pasteImage()}>클립보드 붙여넣기</button>
               </div>
+              {index && (
+                <label className="field">이미지 삽입 대상
+                  <select value={targetNodeId} onChange={(e) => setTargetNodeId(e.target.value)}>
+                    <option value="">자동 선택</option>
+                    {index.formSlots.map((s) => <option key={s.targetNodeId} value={s.targetNodeId}>{s.labelText} ({s.targetNodeId})</option>)}
+                    {index.paragraphs.filter((p) => !p.inHeaderFooter).slice(0, 40).map((p) => (
+                      <option key={p.nodeId} value={p.nodeId}>{p.nodeId} {p.text.slice(0, 24)}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
               <div className="gallery">
                 {(project?.images ?? []).map((img) => (
                   <button key={img.id} className="card" onClick={() => void insertImage(img.id)}>
@@ -392,7 +431,14 @@ export default function App() {
               </>
             )}
             <div className="row">
-              <button onClick={async () => { await window.hanEditor.saveSettings({ settings, keys }); setSettingsOpen(false) }}>저장</button>
+              <button onClick={async () => {
+                const result = await window.hanEditor.saveSettings({ settings, keys }) as { ok: boolean; error?: string }
+                if (!result.ok) {
+                  setStatus(result.error ?? 'API 키를 저장하지 못했습니다.')
+                  return
+                }
+                setSettingsOpen(false)
+              }}>저장</button>
               <button onClick={() => setSettingsOpen(false)}>닫기</button>
             </div>
           </div>

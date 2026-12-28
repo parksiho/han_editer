@@ -87,24 +87,49 @@ async function* streamOpenAiCompat(
     })
   })
   if (!response.ok) throw new Error(`모델 호출 실패 (${response.status})`)
+  const assembler = createOpenAiToolCallAssembler()
   for await (const data of iterateSse(response)) {
     if (data === '[DONE]') break
     const json = JSON.parse(data) as {
-      choices?: Array<{ delta?: { content?: string; tool_calls?: Array<{ function?: { name?: string; arguments?: string } }> } }>
+      choices?: Array<{
+        delta?: { content?: string; tool_calls?: Array<{ index?: number; function?: { name?: string; arguments?: string } }> }
+        finish_reason?: string | null
+      }>
     }
     const delta = json.choices?.[0]?.delta
     if (delta?.content) yield { type: 'text', text: delta.content }
-    for (const call of delta?.tool_calls ?? []) {
-      if (call.function?.name) {
-        yield {
-          type: 'tool',
-          toolName: call.function.name,
-          toolArgs: safeJson(call.function.arguments ?? '{}')
-        }
-      }
-    }
+    assembler.push(delta?.tool_calls ?? [])
+  }
+  for (const tool of assembler.finish()) {
+    yield { type: 'tool', toolName: tool.name, toolArgs: tool.args }
   }
   yield { type: 'done' }
+}
+
+export interface AssembledToolCall {
+  name: string
+  args: Record<string, unknown>
+}
+
+export function createOpenAiToolCallAssembler() {
+  const buffers = new Map<number, { name: string; args: string }>()
+  return {
+    push(calls: Array<{ index?: number; function?: { name?: string; arguments?: string } }>) {
+      for (const call of calls) {
+        const index = call.index ?? 0
+        const current = buffers.get(index) ?? { name: '', args: '' }
+        if (call.function?.name) current.name = call.function.name
+        if (call.function?.arguments) current.args += call.function.arguments
+        buffers.set(index, current)
+      }
+    },
+    finish(): AssembledToolCall[] {
+      return [...buffers.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .filter(([, value]) => value.name)
+        .map(([, value]) => ({ name: value.name, args: safeJson(value.args || '{}') }))
+    }
+  }
 }
 
 async function* streamAnthropic(settings: AiSettings, apiKey: string, messages: ChatMessage[]): AsyncGenerator<StreamChunk> {
@@ -146,17 +171,28 @@ async function* streamGemini(settings: AiSettings, apiKey: string, messages: Cha
       contents: messages
         .filter((m) => m.role !== 'system')
         .map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
-      systemInstruction: { parts: [{ text: messages.find((m) => m.role === 'system')?.content ?? '' }] }
+      systemInstruction: { parts: [{ text: messages.find((m) => m.role === 'system')?.content ?? '' }] },
+      tools: [{ functionDeclarations: PATCH_TOOLS.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })) }]
     })
   })
   if (!response.ok) throw new Error(`Gemini 호출 실패 (${response.status})`)
   for await (const data of iterateSse(response)) {
     if (!data) continue
-    const json = JSON.parse(data) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> }
-    const text = json.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('')
-    if (text) yield { type: 'text', text }
+    const json = JSON.parse(data) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }> } }>
+    }
+    for (const part of json.candidates?.[0]?.content?.parts ?? []) {
+      if (part.text) yield { type: 'text', text: part.text }
+      if (part.functionCall?.name) {
+        yield { type: 'tool', toolName: part.functionCall.name, toolArgs: part.functionCall.args ?? {} }
+      }
+    }
   }
   yield { type: 'done' }
+}
+
+export function geminiToolsPayload() {
+  return [{ functionDeclarations: PATCH_TOOLS.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })) }]
 }
 
 async function* streamOllama(settings: AiSettings, messages: ChatMessage[]): AsyncGenerator<StreamChunk> {

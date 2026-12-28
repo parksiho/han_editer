@@ -57,6 +57,61 @@ export function textOf(el: XmlElement): string {
   return texts.map((t) => t.textContent ?? '').join('')
 }
 
+export function isInsideNested(el: XmlElement, root: XmlElement, names: string[]): boolean {
+  let cur: XmlNode | null = el.parentNode
+  while (cur && cur !== root) {
+    if (isElement(cur) && names.includes(localName(cur))) return true
+    cur = cur.parentNode
+  }
+  return false
+}
+
+export function directRuns(para: XmlElement): XmlElement[] {
+  return childElements(para, 'run')
+}
+
+export function directTextNodes(para: XmlElement): XmlElement[] {
+  const out: XmlElement[] = []
+  for (const run of directRuns(para)) {
+    for (const child of childElements(run)) {
+      if (localName(child) === 't') out.push(child)
+    }
+  }
+  return out
+}
+
+export function paragraphDirectText(para: XmlElement): string {
+  let text = ''
+  for (const run of directRuns(para)) {
+    for (const child of childElements(run)) {
+      const name = localName(child)
+      if (name === 't') text += child.textContent ?? ''
+      if (name === 'lineBreak' || name === 'linebreak') text += '\n'
+    }
+  }
+  return text
+}
+
+export function cellDirectParagraphs(cell: XmlElement): XmlElement[] {
+  return descendants(cell, 'p').filter((p) => ancestor(p, 'tc') === cell && !isInsideNested(p, cell, ['tbl']))
+}
+
+export function cellDirectText(cell: XmlElement): string {
+  return cellDirectParagraphs(cell)
+    .map((p) => paragraphDirectText(p))
+    .join('\n')
+}
+
+const ILLEGAL_XML_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g
+
+export function sanitizeXmlText(text: string): string {
+  return text.replace(ILLEGAL_XML_CHARS, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+}
+
+export function setTextNodeContent(el: XmlElement, text: string): void {
+  el.textContent = sanitizeXmlText(text).replaceAll('\n', '')
+}
+
 export function ancestor(el: XmlElement, name: string): XmlElement | null {
   let cur: XmlNode | null = el.parentNode
   while (cur) {

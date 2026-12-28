@@ -9,6 +9,7 @@ import { PatchHistory } from '../shared/hwpx/transaction'
 import { atomicWriteFile, ensureBackup, readFileBuffer } from '../shared/hwpx/file-safety'
 import { ProjectHub } from '../shared/refs/project-hub'
 import { extractTextFromFile } from '../shared/refs/extract-text'
+import { assertExtractPathAllowed, assertSafeProjectId } from '../shared/refs/path-guard'
 import { listOllamaModels, streamChat, type ChatMessage } from '../shared/ai/providers'
 import { buildSystemPrompt } from '../shared/ai/prompt'
 
@@ -19,6 +20,7 @@ let history: PatchHistory | null = null
 let currentPath: string | null = null
 let currentKind: 'hwpx' | 'hwp' | null = null
 const backedUp = new Set<string>()
+const dialogSelectedPaths = new Set<string>()
 
 function userDataPath(...parts: string[]): string {
   return join(app.getPath('userData'), ...parts)
@@ -52,14 +54,16 @@ function saveSettings(settings: AiSettings): void {
 
 function encryptSecret(value: string): string {
   if (!value) return ''
-  if (!safeStorage.isEncryptionAvailable()) return Buffer.from(value, 'utf8').toString('base64')
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error('이 환경에서는 OS 보안 저장소(safeStorage)를 사용할 수 없어 API 키를 저장하지 않습니다.')
+  }
   return safeStorage.encryptString(value).toString('base64')
 }
 
 function decryptSecret(value: string): string {
   if (!value) return ''
+  if (!safeStorage.isEncryptionAvailable()) return ''
   try {
-    if (!safeStorage.isEncryptionAvailable()) return Buffer.from(value, 'base64').toString('utf8')
     return safeStorage.decryptString(Buffer.from(value, 'base64'))
   } catch {
     return ''
@@ -112,7 +116,7 @@ function capturePermission(): CapturePermissionStatus {
   return {
     platform: 'darwin',
     status,
-    needsPermission: status !== 'granted',
+    needsPermission: status === 'denied' || status === 'restricted',
     guide: SCREEN_PERMISSION_GUIDE
   }
 }
@@ -135,6 +139,7 @@ ipcMain.handle('dialog:openDocument', async () => {
     properties: ['openFile']
   })
   if (result.canceled || !result.filePaths[0]) return null
+  dialogSelectedPaths.add(result.filePaths[0])
   return openDocument(result.filePaths[0])
 })
 
@@ -220,35 +225,52 @@ ipcMain.handle('document:previewOps', async (_e, ops: PatchOp[]) => {
   return history.preview(ops)
 })
 
-ipcMain.handle('settings:get', async () => ({ settings: loadSettings(), keysPresent: Object.fromEntries(Object.entries(loadKeys()).map(([k, v]) => [k, Boolean(v)])) }))
+ipcMain.handle('settings:get', async () => ({
+  settings: loadSettings(),
+  keysPresent: Object.fromEntries(Object.entries(loadKeys()).map(([k, v]) => [k, Boolean(v)])),
+  encryptionAvailable: safeStorage.isEncryptionAvailable()
+}))
 
 ipcMain.handle('settings:save', async (_e, payload: { settings: AiSettings; keys?: Record<string, string> }) => {
   saveSettings(payload.settings)
-  if (payload.keys) saveKeys({ ...loadKeys(), ...payload.keys })
-  return true
+  if (payload.keys && Object.values(payload.keys).some(Boolean)) {
+    if (!safeStorage.isEncryptionAvailable()) {
+      return {
+        ok: false,
+        error: 'OS 보안 저장소(safeStorage)를 사용할 수 없어 API 키를 저장하지 않았습니다. 평문 저장은 허용되지 않습니다.'
+      }
+    }
+    saveKeys({ ...loadKeys(), ...payload.keys })
+  }
+  return { ok: true }
 })
 
 ipcMain.handle('ollama:tags', async (_e, baseUrl: string) => listOllamaModels(baseUrl || 'http://localhost:11434'))
 
 ipcMain.handle('projects:list', async () => hub().listProjects())
 ipcMain.handle('projects:create', async (_e, name: string) => hub().createProject(name))
-ipcMain.handle('projects:load', async (_e, id: string) => hub().load(id))
+ipcMain.handle('projects:load', async (_e, id: string) => hub().load(assertSafeProjectId(id)))
 ipcMain.handle('projects:addFile', async (_e, projectId: string) => {
+  assertSafeProjectId(projectId)
   const result = await dialog.showOpenDialog({
     title: '참고 파일 추가',
     filters: [{ name: '참고 문서', extensions: ['txt', 'md', 'pdf', 'docx', 'hwp', 'hwpx', 'json', 'csv'] }],
     properties: ['openFile', 'multiSelections']
   })
   if (result.canceled) return hub().load(projectId)
-  for (const file of result.filePaths) await hub().addReferenceFile(projectId, file)
+  for (const file of result.filePaths) {
+    dialogSelectedPaths.add(file)
+    await hub().addReferenceFile(projectId, file)
+  }
   return hub().load(projectId)
 })
-ipcMain.handle('projects:toggleFile', async (_e, projectId: string, fileId: string, enabled: boolean) => hub().setFileEnabled(projectId, fileId, enabled))
-ipcMain.handle('projects:removeFile', async (_e, projectId: string, fileId: string) => hub().removeFile(projectId, fileId))
-ipcMain.handle('projects:context', async (_e, projectId: string) => hub().enabledContext(projectId))
+ipcMain.handle('projects:toggleFile', async (_e, projectId: string, fileId: string, enabled: boolean) => hub().setFileEnabled(assertSafeProjectId(projectId), fileId, enabled))
+ipcMain.handle('projects:removeFile', async (_e, projectId: string, fileId: string) => hub().removeFile(assertSafeProjectId(projectId), fileId))
+ipcMain.handle('projects:context', async (_e, projectId: string) => hub().enabledContext(assertSafeProjectId(projectId)))
 ipcMain.handle('projects:addImage', async (_e, projectId: string, payload: { base64: string; mimeType: string; name: string; source: 'capture' | 'upload' | 'clipboard' }) => {
-  return hub().addImage(projectId, Buffer.from(payload.base64, 'base64'), payload.mimeType, payload.name, payload.source)
+  return hub().addImage(assertSafeProjectId(projectId), Buffer.from(payload.base64, 'base64'), payload.mimeType, payload.name, payload.source)
 })
+ipcMain.handle('projects:readImage', async (_e, projectId: string, imageId: string) => hub().readImage(assertSafeProjectId(projectId), imageId))
 
 ipcMain.handle('capture:permission', async () => capturePermission())
 ipcMain.handle('capture:openSettings', async () => {
@@ -257,11 +279,23 @@ ipcMain.handle('capture:openSettings', async () => {
 ipcMain.handle('capture:screen', async () => {
   const perm = capturePermission()
   if (perm.needsPermission) return { ok: false, permission: perm }
-  const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 1600, height: 900 } })
-  const first = sources[0]
-  if (!first) return { ok: false, permission: perm, error: '캡처할 화면이 없습니다.' }
-  const png = first.thumbnail.toPNG()
-  return { ok: true, permission: perm, name: first.name, mimeType: 'image/png', base64: png.toString('base64') }
+  try {
+    const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 1600, height: 900 } })
+    const first = sources[0]
+    if (!first) {
+      const after = capturePermission()
+      return { ok: false, permission: after, error: '캡처할 화면이 없습니다.' }
+    }
+    const png = first.thumbnail.toPNG()
+    return { ok: true, permission: capturePermission(), name: first.name, mimeType: 'image/png', base64: png.toString('base64') }
+  } catch (error) {
+    const after = capturePermission()
+    return {
+      ok: false,
+      permission: after.needsPermission ? after : { ...after, needsPermission: process.platform === 'darwin' },
+      error: error instanceof Error ? error.message : String(error)
+    }
+  }
 })
 ipcMain.handle('image:pick', async () => {
   const result = await dialog.showOpenDialog({
@@ -271,6 +305,7 @@ ipcMain.handle('image:pick', async () => {
   })
   if (result.canceled || !result.filePaths[0]) return null
   const filePath = result.filePaths[0]
+  dialogSelectedPaths.add(filePath)
   const bytes = readFileSync(filePath)
   const ext = extname(filePath).toLowerCase()
   const mimeType = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.gif' ? 'image/gif' : ext === '.webp' ? 'image/webp' : 'image/png'
@@ -290,7 +325,7 @@ ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; proj
     messages.unshift({ role: 'system', content: buildSystemPrompt(history.index()) })
   }
   if (payload.projectId) {
-    const ctx = hub().enabledContext(payload.projectId)
+    const ctx = hub().enabledContext(assertSafeProjectId(payload.projectId))
     if (ctx.trim()) messages.splice(1, 0, { role: 'system', content: `활성 참고 자료:\n${ctx}` })
   }
   const sender = event.sender
@@ -300,4 +335,9 @@ ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; proj
   return true
 })
 
-ipcMain.handle('refs:extract', async (_e, filePath: string) => extractTextFromFile(filePath))
+ipcMain.handle('refs:extract', async (_e, filePath: string) => {
+  const allowed = assertExtractPathAllowed(filePath, [...dialogSelectedPaths, ...hub().registeredPaths(), currentPath ?? ''].filter(Boolean), [
+    userDataPath('projects')
+  ])
+  return extractTextFromFile(allowed)
+})

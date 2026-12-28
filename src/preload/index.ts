@@ -20,6 +20,7 @@ const api = {
   projectContext: (projectId: string) => ipcRenderer.invoke('projects:context', projectId),
   addProjectImage: (projectId: string, payload: { base64: string; mimeType: string; name: string; source: 'capture' | 'upload' | 'clipboard' }) =>
     ipcRenderer.invoke('projects:addImage', projectId, payload),
+  readProjectImage: (projectId: string, imageId: string) => ipcRenderer.invoke('projects:readImage', projectId, imageId),
   capturePermission: () => ipcRenderer.invoke('capture:permission'),
   openCaptureSettings: () => ipcRenderer.invoke('capture:openSettings'),
   captureScreen: () => ipcRenderer.invoke('capture:screen'),

@@ -22,7 +22,6 @@
   "dependencies": {
     "@rhwp/core": "^0.9.3",
     "@xmldom/xmldom": "^0.9.12",
-    "electron": "^35.7.5",
     "electron-builder": "^26.4.0",
     "jszip": "^3.10.1",
     "mammoth": "^1.11.0",
@@ -35,6 +34,7 @@
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^5.1.2",
+    "electron": "^35.7.5",
     "electron-vite": "^6.0.0",
     "typescript": "^5.9.3",
     "vite": "^7.3.1",

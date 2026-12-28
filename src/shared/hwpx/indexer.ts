@@ -1,16 +1,19 @@
 import type { DocumentIndex, FormSlot, IndexedCell, IndexedParagraph, IndexedTable } from '../types'
-import { ancestor, attr, descendants, isElement, localName, parseXml, textOf } from './xml'
+import { ancestor, attr, cellDirectParagraphs, cellDirectText, descendants, isElement, localName, paragraphDirectText, parseXml } from './xml'
 import type { HwpxPackage } from './package'
 import type { Element as XmlElement } from '@xmldom/xmldom'
 
-function sectionIndexFromPath(path: string): number {
+export function sectionIndexFromPath(path: string): number {
   const m = /section(\d+)\.xml$/i.exec(path)
   return m ? Number(m[1]) : 0
 }
 
-function paragraphNodeId(sectionIdx: number, para: XmlElement, ordinal: number): string {
-  const id = attr(para, 'id')
-  return id ? `sec${sectionIdx}:p:${id}` : `sec${sectionIdx}:pord:${ordinal}`
+export function paragraphNodeId(sectionIdx: number, ordinal: number): string {
+  return `sec${sectionIdx}:pord:${ordinal}`
+}
+
+export function tableNodeId(sectionIdx: number, ordinal: number): string {
+  return `sec${sectionIdx}:tblord:${ordinal}`
 }
 
 function firstCharPr(para: XmlElement): string {
@@ -21,32 +24,40 @@ function firstCharPr(para: XmlElement): string {
   return '0'
 }
 
+function tableOrdinalMap(doc: ReturnType<typeof parseXml>): Map<XmlElement, number> {
+  const map = new Map<XmlElement, number>()
+  descendants(doc, 'tbl').forEach((tbl, i) => map.set(tbl, i))
+  return map
+}
+
 function collectParagraphs(sectionXml: string, sectionPath: string): IndexedParagraph[] {
   const doc = parseXml(sectionXml)
   const sectionIdx = sectionIndexFromPath(sectionPath)
+  const tables = tableOrdinalMap(doc)
   const paras = descendants(doc, 'p')
   return paras.map((para, ordinal) => {
     const cell = ancestor(para, 'tc')
     const table = ancestor(para, 'tbl')
     const header = ancestor(para, 'header')
     const footer = ancestor(para, 'footer')
-    const tableNodeId = table ? `sec${sectionIdx}:tbl:${attr(table, 'id') || String(ordinal)}` : undefined
+    const tblOrd = table ? tables.get(table) : undefined
+    const tblId = tblOrd !== undefined ? tableNodeId(sectionIdx, tblOrd) : undefined
     let cellNodeId: string | undefined
-    if (cell && table) {
+    if (cell && tblId) {
       const addr = descendants(cell, 'cellAddr')[0]
       const row = addr ? attr(addr, 'rowAddr', '0') : '0'
       const col = addr ? attr(addr, 'colAddr', '0') : '0'
-      cellNodeId = `${tableNodeId}:r${row}c${col}`
+      cellNodeId = `${tblId}:r${row}c${col}`
     }
     return {
-      nodeId: paragraphNodeId(sectionIdx, para, ordinal),
+      nodeId: paragraphNodeId(sectionIdx, ordinal),
       sectionPath,
       paraId: attr(para, 'id'),
-      text: textOf(para),
+      text: paragraphDirectText(para),
       paraPrIDRef: attr(para, 'paraPrIDRef', '0'),
       firstCharPrIDRef: firstCharPr(para),
       inHeaderFooter: Boolean(header || footer),
-      tableNodeId,
+      tableNodeId: tblId,
       cellNodeId
     }
   })
@@ -55,9 +66,10 @@ function collectParagraphs(sectionXml: string, sectionPath: string): IndexedPara
 function collectTables(sectionXml: string, sectionPath: string): IndexedTable[] {
   const doc = parseXml(sectionXml)
   const sectionIdx = sectionIndexFromPath(sectionPath)
+  const paras = descendants(doc, 'p')
   const tables = descendants(doc, 'tbl')
   return tables.map((tbl, tblOrdinal) => {
-    const tableNodeId = `sec${sectionIdx}:tbl:${attr(tbl, 'id') || String(tblOrdinal)}`
+    const tblId = tableNodeId(sectionIdx, tblOrdinal)
     const cells: IndexedCell[] = descendants(tbl, 'tc')
       .filter((tc) => ancestor(tc, 'tbl') === tbl)
       .map((tc) => {
@@ -65,22 +77,22 @@ function collectTables(sectionXml: string, sectionPath: string): IndexedTable[] 
         const span = descendants(tc, 'cellSpan')[0]
         const rowAddr = Number(addr ? attr(addr, 'rowAddr', '0') : '0')
         const colAddr = Number(addr ? attr(addr, 'colAddr', '0') : '0')
-        const paragraphs = descendants(tc, 'p').filter((p) => ancestor(p, 'tc') === tc)
+        const paragraphs = cellDirectParagraphs(tc)
         return {
-          nodeId: `${tableNodeId}:r${rowAddr}c${colAddr}`,
+          nodeId: `${tblId}:r${rowAddr}c${colAddr}`,
           sectionPath,
-          tableNodeId,
+          tableNodeId: tblId,
           rowAddr,
           colAddr,
           rowSpan: Number(span ? attr(span, 'rowSpan', '1') : '1'),
           colSpan: Number(span ? attr(span, 'colSpan', '1') : '1'),
           borderFillIDRef: attr(tc, 'borderFillIDRef', ''),
-          text: textOf(tc),
-          paragraphIds: paragraphs.map((p, i) => paragraphNodeId(sectionIdx, p, i))
+          text: cellDirectText(tc),
+          paragraphIds: paragraphs.map((p) => paragraphNodeId(sectionIdx, paras.indexOf(p)))
         }
       })
     return {
-      nodeId: tableNodeId,
+      nodeId: tblId,
       sectionPath,
       rowCnt: Number(attr(tbl, 'rowCnt', '0')),
       colCnt: Number(attr(tbl, 'colCnt', '0')),
@@ -151,27 +163,14 @@ export function indexHwpxPackage(pkg: HwpxPackage): DocumentIndex {
   }
 }
 
-export function findParagraphElement(sectionXml: string, nodeId: string): { doc: ReturnType<typeof parseXml>; para: XmlElement } {
-  const doc = parseXml(sectionXml)
-  const sectionIdx = 0
-  const paras = descendants(doc, 'p')
-  for (let i = 0; i < paras.length; i++) {
-    const id = paragraphNodeId(sectionIndexFromPath(nodeId.startsWith('sec') ? `section${nodeId.slice(3, 4)}.xml` : 'section0.xml'), paras[i], i)
-    if (id === nodeId || paragraphNodeId(Number((/^sec(\d+)/.exec(nodeId) ?? ['', '0'])[1]), paras[i], i) === nodeId) {
-      return { doc, para: paras[i] }
-    }
-  }
-  throw new Error(`문단을 찾을 수 없습니다: ${nodeId}`)
-}
-
 export function resolveParagraph(sectionXml: string, sectionPath: string, nodeId: string): XmlElement {
-  const paras = collectParagraphs(sectionXml, sectionPath)
-  const found = paras.find((p) => p.nodeId === nodeId)
-  if (!found) throw new Error(`문단을 찾을 수 없습니다: ${nodeId}`)
+  const sectionIdx = sectionIndexFromPath(sectionPath)
+  const match = /^sec(\d+):pord:(\d+)$/.exec(nodeId)
+  if (!match || Number(match[1]) !== sectionIdx) {
+    throw new Error(`문단 nodeId 형식이 올바르지 않습니다: ${nodeId}`)
+  }
   const doc = parseXml(sectionXml)
-  const all = descendants(doc, 'p')
-  const idx = paras.findIndex((p) => p.nodeId === nodeId)
-  const para = all[idx]
+  const para = descendants(doc, 'p')[Number(match[2])]
   if (!para || !isElement(para) || localName(para) !== 'p') {
     throw new Error(`문단 DOM을 확인할 수 없습니다: ${nodeId}`)
   }
