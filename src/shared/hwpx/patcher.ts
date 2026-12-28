@@ -30,6 +30,7 @@ import {
   serializeXml
 } from './xml'
 import {
+  applyBodyCharPrToGuideRuns,
   applyCharPrToParagraph,
   applyParaPrToParagraph,
   findBodyCharPrId,
@@ -438,14 +439,15 @@ function inheritEmptyCellStyles(cell: XmlElement): void {
 
 function normalizeGuideStyles(pkg: HwpxPackage, para: XmlElement, previousText: string): void {
   const styles = headerStyles(pkg)
-  if (!isGuideText(previousText) && !isGuideParagraph(para, styles) && !isGuideText(paragraphDirectText(para))) {
-    const charPr = paragraphCharPrId(para)
-    const style = styles.get(charPr)
-    if (!style?.italic && !(style && style.textColor !== '#000000' && style.textColor !== '')) return
-  }
-  if (isGuideText(previousText) || isGuideParagraph(para, styles)) {
-    applyCharPrToParagraph(para, findBodyCharPrId(styles, '0'))
-  }
+  const previousWasGuide = isGuideText(previousText)
+  const hasGuideRun = directRuns(para).some((run) => {
+    const style = styles.get(attr(run, 'charPrIDRef'))
+    return Boolean(style && (style.italic || style.textColor !== '#000000') && !style.bold && !style.underline)
+  })
+  if (!previousWasGuide && !hasGuideRun) return
+  const bodyId = findBodyCharPrId(styles)
+  if (!bodyId) return
+  applyBodyCharPrToGuideRuns(para, styles, bodyId, previousWasGuide)
 }
 
 function previewResolvedOp(batch: PatchBatch, op: PatchOp, target: ResolvedTarget): PatchPreview {
@@ -538,6 +540,61 @@ function nextParaId(doc: XmlDocument): string {
   return String(max + 1)
 }
 
+function nextSubListId(doc: XmlDocument): string {
+  const used = new Set<string>()
+  for (const sub of descendants(doc, 'subList')) {
+    const id = attr(sub, 'id')
+    if (id) used.add(id)
+  }
+  let n = 1
+  while (used.has(String(n))) n += 1
+  return String(n)
+}
+
+function cellSubList(cell: XmlElement): XmlElement | null {
+  return descendants(cell, 'subList').find((sub) => ancestor(sub, 'tc') === cell) ?? childElements(cell, 'subList')[0] ?? null
+}
+
+function ensureCellHasParagraph(cell: XmlElement, doc: XmlDocument): XmlElement {
+  const paras = cellDirectParagraphs(cell)
+  if (paras[0]) return paras[0]
+  const sub = cellSubList(cell)
+  if (!sub) throw new PatchError('셀에 hp:subList가 없습니다.')
+  const para = doc.createElement('hp:p')
+  para.setAttribute('id', nextParaId(doc))
+  para.setAttribute('paraPrIDRef', '0')
+  para.setAttribute('styleIDRef', '0')
+  const run = doc.createElement('hp:run')
+  run.setAttribute('charPrIDRef', '0')
+  const t = doc.createElement('hp:t')
+  run.appendChild(t)
+  para.appendChild(run)
+  sub.appendChild(para)
+  return para
+}
+
+function clearGuideParagraphsInCell(cell: XmlElement, styles: ReturnType<typeof headerStyles>, doc: XmlDocument): boolean {
+  const paras = cellDirectParagraphs(cell)
+  const guideParas = paras.filter((para) => isGuideParagraph(para, styles) || isGuideText(paragraphDirectText(para)))
+  if (guideParas.length === 0 && !isGuideCell(cell, styles)) return false
+  const bodyId = findBodyCharPrId(styles)
+  if (guideParas.length === paras.length || isGuideText(cellDirectText(cell))) {
+    const first = paras[0] ?? ensureCellHasParagraph(cell, doc)
+    writeDirectText(first, '')
+    if (bodyId) applyCharPrToParagraph(first, bodyId)
+    for (const extra of cellDirectParagraphs(cell).slice(1)) {
+      extra.parentNode?.removeChild(extra)
+    }
+    ensureCellHasParagraph(cell, doc)
+    return true
+  }
+  for (const para of guideParas) {
+    para.parentNode?.removeChild(para)
+  }
+  ensureCellHasParagraph(cell, doc)
+  return true
+}
+
 function applyAppendTableRow(batch: PatchBatch, target: ResolvedTarget, op: Extract<PatchOp, { type: 'append_table_row' }>): DocumentChange {
   if (!target.table) throw new PatchError(`표를 찾을 수 없습니다: ${op.tableId}`)
   const tbl = target.table
@@ -553,7 +610,9 @@ function applyAppendTableRow(batch: PatchBatch, target: ResolvedTarget, op: Extr
     throw new PatchError('템플릿 행에 세로 병합(rowSpan > 1)이 있어 행을 추가할 수 없습니다. 표 구조가 깨지지 않도록 작업을 중단했습니다.')
   }
   if (op.cells.length !== templateCells.length) {
-    throw new PatchError(`셀 개수가 템플릿 행과 다릅니다. 필요 ${templateCells.length}개, 입력 ${op.cells.length}개.`)
+    throw new PatchError(
+      `셀 개수가 템플릿 행의 실제 hp:tc 개수와 다릅니다. 필요 ${templateCells.length}개(표 colCnt=${attr(tbl, 'colCnt', '?')}), 입력 ${op.cells.length}개.`
+    )
   }
 
   const insertAfterRow = templateIndex
@@ -583,10 +642,15 @@ function applyAppendTableRow(batch: PatchBatch, target: ResolvedTarget, op: Extr
     }
   }
 
-  const clonedCells = rowDirectCells(cloned)
+  const clonedCells = rowDirectCells(cloned).sort((a, b) => cellAddrOf(a).col - cellAddrOf(b).col)
+  if (clonedCells.length !== op.cells.length) {
+    throw new PatchError(`복제된 행의 hp:tc 개수와 cells[] 길이가 일치하지 않습니다.`)
+  }
   clonedCells.forEach((cell, i) => {
     const addr = descendants(cell, 'cellAddr')[0]
     if (addr) addr.setAttribute('rowAddr', String(newRowAddr))
+    const sub = cellSubList(cell)
+    if (sub) sub.setAttribute('id', nextSubListId(session.doc))
     for (const para of cellDirectParagraphs(cell)) {
       para.setAttribute('id', nextParaId(session.doc))
     }
@@ -642,11 +706,7 @@ function applyDropGuides(batch: PatchBatch, op: Extract<PatchOp, { type: 'drop_g
         if (!nodeMatchesDropTarget(cellId, targets)) continue
         if (!isGuideCell(cell, styles) && !isGuideText(cellDirectText(cell))) continue
         const before = cellDirectText(cell)
-        const paras = cellDirectParagraphs(cell)
-        if (paras[0]) {
-          writeDirectText(paras[0], '')
-          applyCharPrToParagraph(paras[0], findBodyCharPrId(styles, '0'))
-        }
+        if (!clearGuideParagraphsInCell(cell, styles, session.doc)) continue
         removed.push(`${cellId}:${before}`)
         session.dirty = true
       }

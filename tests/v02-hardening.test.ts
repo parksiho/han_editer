@@ -175,8 +175,7 @@ describe('v0.2 features and P2 hardening', () => {
     expect(structured.tables[0].keyValues.some((kv) => kv.key === '과제명')).toBe(true)
     expect(structured.plainText).toContain('(주)샘플기업')
     const prompt = buildSystemPrompt(indexHwpxPackage((await loadFixture()).pkg), undefined, {
-      migratePrior: true,
-      priorExtracts: [structured]
+      migratePrior: true
     })
     expect(prompt).toContain('이전 제출본')
     expect(prompt).toContain('[확인 필요: ○○○]')

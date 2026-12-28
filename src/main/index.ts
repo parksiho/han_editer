@@ -11,7 +11,7 @@ import { ProjectHub } from '../shared/refs/project-hub'
 import { extractTextFromFile } from '../shared/refs/extract-text'
 import { assertExtractPathAllowed, assertSafeProjectId } from '../shared/refs/path-guard'
 import { listOllamaModels, streamChat, type ChatMessage } from '../shared/ai/providers'
-import { buildSystemPrompt } from '../shared/ai/prompt'
+import { attachReferenceDataToUserMessages, buildSystemPrompt } from '../shared/ai/prompt'
 import { PromptTemplateStore } from '../shared/ai/prompt-templates'
 import { validateOllamaBaseUrl } from '../shared/ai/ollama-url'
 
@@ -116,11 +116,22 @@ function createWindow(): void {
     void confirmClose()
   })
 
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!isAllowedAppNavigation(url)) event.preventDefault()
+  })
+
   if (process.env.ELECTRON_RENDERER_URL) {
     mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
   } else {
     mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
   }
+}
+
+function isAllowedAppNavigation(url: string): boolean {
+  if (url.startsWith('file://')) return true
+  const devUrl = process.env.ELECTRON_RENDERER_URL
+  return Boolean(devUrl && url.startsWith(devUrl))
 }
 
 async function confirmClose(): Promise<void> {
@@ -389,26 +400,21 @@ ipcMain.handle('projects:structured', async (_e, projectId: string) => hub().ena
 ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; projectId?: string; presetId?: string; migratePrior?: boolean }) => {
   const settings = loadSettings()
   const keys = loadKeys()
-  const messages = [...payload.messages]
+  let messages = [...payload.messages]
   const preset = payload.presetId ? promptStore().get(payload.presetId) : undefined
-  const priorExtracts = payload.projectId ? hub().enabledStructuredHwpx(assertSafeProjectId(payload.projectId)) : []
   if (history) {
     messages.unshift({
       role: 'system',
       content: buildSystemPrompt(history.index(), history.index().formSlots, {
         extraPreset: preset?.body,
-        priorExtracts: payload.migratePrior ? priorExtracts : [],
         migratePrior: Boolean(payload.migratePrior)
       })
     })
   }
   if (payload.projectId) {
-    const ctx = hub().enabledContext(assertSafeProjectId(payload.projectId))
-    if (ctx.trim()) messages.splice(1, 0, { role: 'system', content: `활성 참고 자료:\n${ctx}` })
-    if (payload.migratePrior) {
-      const structured = hub().enabledStructuredContext(assertSafeProjectId(payload.projectId))
-      if (structured.trim()) messages.splice(1, 0, { role: 'system', content: `이전 제출본 구조화 추출:\n${structured}` })
-    }
+    const parts = [hub().enabledContext(assertSafeProjectId(payload.projectId))]
+    if (payload.migratePrior) parts.push(hub().enabledStructuredContext(assertSafeProjectId(payload.projectId)))
+    messages = attachReferenceDataToUserMessages(messages, parts.filter((part) => part.trim()).join('\n\n'))
   }
   const sender = event.sender
   for await (const chunk of streamChat(settings, keys, messages)) {

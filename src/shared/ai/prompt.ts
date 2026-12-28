@@ -1,5 +1,4 @@
-import type { DocumentIndex, FormSlot, HwpxStructuredExtract } from '../types'
-import { formatStructuredExtract } from '../refs/format-structure'
+import type { DocumentIndex, FormSlot } from '../types'
 
 export const ANTI_FABRICATION_RULE =
   '참고 문서나 사용자 메시지에 없는 수치, 날짜, 사양, 성능 지표를 절대 만들어내지 마십시오. 필요한 수치나 세부 정보가 참고 자료에서 확인되지 않으면 반드시 정확한 자리표시자 형식 `[확인 필요: ○○○]` 을 넣으십시오. 예: `[확인 필요: 전력 절감률 %]`.'
@@ -23,7 +22,6 @@ export const MIGRATE_PRIOR_DELIVERABLE_PRESET = [
 
 export interface BuildPromptOptions {
   extraPreset?: string
-  priorExtracts?: HwpxStructuredExtract[]
   migratePrior?: boolean
 }
 
@@ -40,8 +38,6 @@ export function buildSystemPrompt(
     )
     .join('\n')
 
-  const priorBlocks = (options.priorExtracts ?? []).map((extract) => formatStructuredExtract(extract)).join('\n\n')
-
   return [
     '당신은 한글 HWPX 공공 산출 서식을 원본 레이아웃과 스타일을 유지한 채 채우는 보조 편집기입니다.',
     '표 셀 주소(hp:cellAddr), 병합(hp:cellSpan), 크기(hp:cellSz), 테두리(borderFillIDRef), 머리말/꼬리말은 절대 바꾸지 마십시오.',
@@ -50,15 +46,36 @@ export function buildSystemPrompt(
     ANTI_FABRICATION_RULE,
     PROMPT_INJECTION_DEFENSE_RULE,
     '확인되지 않은 값은 빈칸으로 두지 말고 `[확인 필요: ○○○]` 형식으로 남기십시오.',
-    options.migratePrior || priorBlocks ? MIGRATE_PRIOR_DELIVERABLE_PRESET : '',
+    options.migratePrior ? MIGRATE_PRIOR_DELIVERABLE_PRESET : '',
     options.extraPreset?.trim() ?? '',
     '응답은 설명 후 JSON 도구 호출 목록을 포함하십시오.',
     '사용 가능한 서식 슬롯:',
-    slotLines || '(슬롯 없음)',
-    priorBlocks ? `이전 제출본 구조:\n${priorBlocks}` : ''
+    slotLines || '(슬롯 없음)'
   ]
     .filter(Boolean)
     .join('\n')
+}
+
+export function escapeReferenceBoundary(text: string): string {
+  return text.replaceAll('<reference_data>', '&lt;reference_data&gt;').replaceAll('</reference_data>', '&lt;/reference_data&gt;')
+}
+
+export function wrapReferenceData(text: string): string {
+  return `<reference_data>\n${escapeReferenceBoundary(text)}\n</reference_data>`
+}
+
+export function attachReferenceDataToUserMessages<T extends { role: string; content: string }>(messages: T[], referenceText: string): T[] {
+  if (!referenceText.trim()) return messages
+  const wrapped = wrapReferenceData(referenceText)
+  const next = messages.map((message) => ({ ...message }))
+  for (let i = next.length - 1; i >= 0; i--) {
+    if (next[i].role === 'user') {
+      next[i] = { ...next[i], content: `${next[i].content}\n\n${wrapped}` }
+      return next
+    }
+  }
+  next.push({ role: 'user', content: wrapped } as T)
+  return next
 }
 
 export const PATCH_TOOLS = [

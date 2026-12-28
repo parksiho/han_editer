@@ -21,7 +21,20 @@ export function validateOllamaBaseUrl(raw: string | undefined | null): string {
   if (!parsed.hostname) {
     throw new OllamaUrlError('Ollama 주소에 호스트가 없습니다.')
   }
+  if (isBlockedMetadataHost(parsed.hostname)) {
+    throw new OllamaUrlError('Ollama 주소로 링크 로컬/메타데이터 IP(169.254.0.0/16)는 사용할 수 없습니다.')
+  }
   return parsed.toString().replace(/\/$/, '')
+}
+
+function isBlockedMetadataHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (host === '169.254.169.254') return true
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+  if (!ipv4) return false
+  const octets = ipv4.slice(1).map((part) => Number(part))
+  if (octets.some((n) => n > 255)) return false
+  return octets[0] === 169 && octets[1] === 254
 }
 
 export function isAllowedOllamaBaseUrl(raw: string | undefined | null): boolean {
