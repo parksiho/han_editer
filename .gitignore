@@ -1,0 +1,46 @@
+# dependencies
+node_modules/
+
+# build outputs
+dist/
+out/
+release/
+*.tsbuildinfo
+
+# env / secrets
+.env
+.env.*
+!.env.example
+
+# logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# editor
+.idea/
+.vscode/
+*.swp
+
+# local app data / caches
+userData/
+.userdata/
+cache/
+.cache/
+
+# backups created by the editor
+*.bak.hwpx
+*.tmp.*
+
+# copied WASM binary (restored by postinstall)
+src/renderer/public/rhwp_bg.wasm
+
+# test temp
+tmp/
+.tmp/
+coverage/
