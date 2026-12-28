@@ -177,10 +177,20 @@ export interface HwpxStructuredTable {
   keyValues: Array<{ key: string; value: string }>
 }
 
+export interface HwpxBinDataImageMeta {
+  path: string
+  fileName: string
+  ext: string
+  mimeType: string
+  byteSize: number
+  sha256: string
+}
+
 export interface HwpxStructuredExtract {
   fileName?: string
   sections: HwpxStructuredSection[]
   tables: HwpxStructuredTable[]
+  images: HwpxBinDataImageMeta[]
   plainText: string
 }
 
@@ -202,6 +212,7 @@ export interface ReferenceFileMeta {
   textPath: string
   sourcePath: string
   structuredPath?: string
+  extractedImageIds?: string[]
 }
 
 export interface ReferenceImageMeta {
@@ -210,7 +221,11 @@ export interface ReferenceImageMeta {
   mimeType: string
   addedAt: string
   filePath: string
-  source: 'capture' | 'upload' | 'clipboard'
+  source: 'capture' | 'upload' | 'clipboard' | 'hwpx-bindata'
+  byteSize?: number
+  sourceFileId?: string
+  originalPath?: string
+  sha256?: string
 }
 
 export interface ProjectMeta {

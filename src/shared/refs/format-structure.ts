@@ -1,4 +1,5 @@
 import type { HwpxStructuredExtract } from '../types'
+import { formatBinDataImageList } from '../hwpx/bindata'
 
 export function formatStructuredExtract(extract: HwpxStructuredExtract): string {
   const lines: string[] = []
@@ -17,5 +18,6 @@ export function formatStructuredExtract(extract: HwpxStructuredExtract): string 
     for (const kv of table.keyValues) lines.push(`- ${kv.key}: ${kv.value}`)
     for (const row of table.rows) lines.push(`행: ${row.join(' | ')}`)
   }
+  lines.push(formatBinDataImageList(extract.images ?? [], extract.fileName))
   return lines.join('\n')
 }

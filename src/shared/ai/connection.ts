@@ -3,6 +3,7 @@ import { CONNECTION_TIMEOUT_MS, MODEL_LIST_TIMEOUT_MS, createTimeoutController }
 import { normalizeOpenAiCompatBaseUrl } from './http-url'
 import { validateOllamaBaseUrl } from './ollama-url'
 import { ProviderHttpError, toKoreanProviderError } from './provider-errors'
+import { safeFetch } from './safe-fetch'
 import type { ProviderKeys } from './providers'
 
 export interface ConnectionTestResult {
@@ -76,12 +77,13 @@ async function fetchProvider(
   settings: AiSettings,
   keys: ProviderKeys,
   timeoutMs: number,
-  kind: 'test' | 'models'
+  kind: 'test' | 'models',
+  signal?: AbortSignal
 ): Promise<Response> {
   const request = resolveProviderRequest(settings, keys, kind)
-  const timeout = createTimeoutController(timeoutMs)
+  const timeout = createTimeoutController(timeoutMs, signal)
   try {
-    const response = await fetch(request.url, { method: 'GET', headers: request.headers, signal: timeout.signal })
+    const response = await safeFetch(request.url, { method: 'GET', headers: request.headers, signal: timeout.signal })
     if (!response.ok) throw new ProviderHttpError(response.status, settings.provider)
     return response
   } catch (error) {
@@ -111,10 +113,14 @@ function parseModels(provider: AiProviderId, json: unknown): string[] {
   return unique(data.map((model) => model.id ?? ''))
 }
 
-export async function testProviderConnection(settings: AiSettings, keys: ProviderKeys): Promise<ConnectionTestResult> {
+export async function testProviderConnection(
+  settings: AiSettings,
+  keys: ProviderKeys,
+  signal?: AbortSignal
+): Promise<ConnectionTestResult> {
   const started = Date.now()
   try {
-    const response = await fetchProvider(settings, keys, CONNECTION_TIMEOUT_MS, 'test')
+    const response = await fetchProvider(settings, keys, CONNECTION_TIMEOUT_MS, 'test', signal)
     const latencyMs = Date.now() - started
     return {
       ok: true,
@@ -131,9 +137,13 @@ export async function testProviderConnection(settings: AiSettings, keys: Provide
   }
 }
 
-export async function listProviderModels(settings: AiSettings, keys: ProviderKeys): Promise<ModelListResult> {
+export async function listProviderModels(
+  settings: AiSettings,
+  keys: ProviderKeys,
+  signal?: AbortSignal
+): Promise<ModelListResult> {
   try {
-    const response = await fetchProvider(settings, keys, MODEL_LIST_TIMEOUT_MS, 'models')
+    const response = await fetchProvider(settings, keys, MODEL_LIST_TIMEOUT_MS, 'models', signal)
     const json = (await response.json()) as unknown
     return { ok: true, models: parseModels(settings.provider, json) }
   } catch (error) {

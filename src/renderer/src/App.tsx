@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { AiSettings, DocumentChange, DocumentIndex, OpenDocumentResult, PatchOp, ProjectMeta, PromptTemplate } from '../../shared/types'
+import type { AiSettings, DocumentChange, DocumentIndex, OpenDocumentResult, PatchOp, PatchPreview, ProjectMeta, PromptTemplate } from '../../shared/types'
 import { BUILTIN_PROMPT_PRESET_IDS, DEFAULT_AI_SETTINGS } from '../../shared/types'
 import { DiffNavigator, findTextPage, highlightColor } from '../../shared/diff/navigator'
+import { allSelected, diffText, filterSelectedOps, localProposalPreview } from '../../shared/diff/text-diff'
 import { extractPatchOpsFromText } from '../../shared/ai/providers'
 import { isAllowedOllamaBaseUrl } from '../../shared/ai/ollama-url'
 import { isAllowedHttpBaseUrl } from '../../shared/ai/http-url'
@@ -52,6 +53,8 @@ export default function App() {
   const [draft, setDraft] = useState('')
   const [streaming, setStreaming] = useState(false)
   const [proposal, setProposal] = useState<Proposal | null>(null)
+  const [proposalSelected, setProposalSelected] = useState<boolean[]>([])
+  const [proposalPreviews, setProposalPreviews] = useState<PatchPreview[]>([])
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [permOpen, setPermOpen] = useState(false)
   const [permGuide, setPermGuide] = useState('')
@@ -95,6 +98,27 @@ export default function App() {
   useEffect(() => {
     void window.hanEditor.setDirty(dirty)
   }, [dirty])
+
+  useEffect(() => {
+    if (!proposal) {
+      setProposalSelected([])
+      setProposalPreviews([])
+      return
+    }
+    setProposalSelected(allSelected(proposal.ops.length))
+    const fallback = proposal.ops.map((op) => localProposalPreview(op))
+    setProposalPreviews(fallback)
+    if (doc?.kind !== 'hwpx') return
+    let cancelled = false
+    void window.hanEditor.previewOps(proposal.ops).then((previews) => {
+      if (!cancelled) setProposalPreviews(previews as PatchPreview[])
+    }).catch(() => {
+      if (!cancelled) setProposalPreviews(fallback)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [proposal, doc])
 
   useEffect(() => {
     const off = window.hanEditor.onAiChunk((chunk) => {
@@ -290,8 +314,13 @@ export default function App() {
 
   async function applyProposal() {
     if (!proposal) return
+    const selectedOps = filterSelectedOps(proposal.ops, proposalSelected)
+    if (selectedOps.length === 0) {
+      showError(new Error('적용할 제안 항목을 하나 이상 선택하십시오.'), '선택 항목 없음')
+      return
+    }
     try {
-      const res = await window.hanEditor.applyOps(proposal.ops)
+      const res = await window.hanEditor.applyOps(selectedOps)
       setIndex(res.index)
       setUndoCount(res.undoCount)
       setRedoCount(res.redoCount)
@@ -501,6 +530,8 @@ export default function App() {
                 {(project?.images ?? []).map((img) => (
                   <button key={img.id} className="card" onClick={() => void insertImage(img.id)}>
                     <div className="muted">{img.name}</div>
+                    <div className="muted">{img.mimeType}{img.byteSize != null ? ` · ${img.byteSize} bytes` : ''}</div>
+                    {img.source === 'hwpx-bindata' && <div className="muted">이전 제출본 BinData</div>}
                   </button>
                 ))}
               </div>
@@ -560,9 +591,41 @@ export default function App() {
               {proposal && (
                 <div className="card">
                   <strong>패치 제안</strong>
-                  {proposal.ops.map((op, i) => <div key={i} className="muted">{op.type} {(op as { nodeId?: string }).nodeId ?? ''}</div>)}
+                  {proposal.ops.map((op, i) => {
+                    const preview = proposalPreviews[i] ?? localProposalPreview(op)
+                    const parts = diffText(preview.before, preview.after)
+                    return (
+                      <label key={`${op.type}-${i}`} className="proposal-item">
+                        <input
+                          type="checkbox"
+                          checked={proposalSelected[i] !== false}
+                          onChange={(e) => {
+                            setProposalSelected((prev) => {
+                              const next = prev.length === proposal.ops.length ? [...prev] : allSelected(proposal.ops.length)
+                              next[i] = e.target.checked
+                              return next
+                            })
+                          }}
+                        />
+                        <div>
+                          <div className="muted">{op.type} {preview.nodeId}</div>
+                          <div className="proposal-diff">
+                            <div><span className="muted">Before</span> {preview.before || '(없음)'}</div>
+                            <div><span className="muted">After</span> {preview.after || '(삭제)'}</div>
+                            <div className="proposal-diff-parts">
+                              {parts.map((part, partIndex) => (
+                                <span key={partIndex} className={part.type === 'delete' ? 'diff-del' : part.type === 'insert' ? 'diff-add' : undefined}>
+                                  {part.text}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      </label>
+                    )
+                  })}
                   <div className="row">
-                    <button onClick={() => void applyProposal()}>적용</button>
+                    <button onClick={() => void applyProposal()}>선택 항목 적용</button>
                     <button onClick={() => setProposal(null)}>거절</button>
                   </div>
                 </div>

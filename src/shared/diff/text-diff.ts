@@ -1,0 +1,97 @@
+import type { PatchOp, PatchPreview } from '../types'
+
+export type DiffPartType = 'equal' | 'delete' | 'insert'
+
+export interface TextDiffPart {
+  type: DiffPartType
+  text: string
+}
+
+function lcsTable(a: string[], b: string[]): number[][] {
+  const rows = a.length + 1
+  const cols = b.length + 1
+  const table = Array.from({ length: rows }, () => Array<number>(cols).fill(0))
+  for (let i = 1; i < rows; i++) {
+    for (let j = 1; j < cols; j++) {
+      table[i][j] = a[i - 1] === b[j - 1] ? table[i - 1][j - 1] + 1 : Math.max(table[i - 1][j], table[i][j - 1])
+    }
+  }
+  return table
+}
+
+function tokenize(text: string): string[] {
+  if (!text) return []
+  return [...text]
+}
+
+export function diffText(before: string, after: string): TextDiffPart[] {
+  if (before === after) return before ? [{ type: 'equal', text: before }] : []
+  const a = tokenize(before)
+  const b = tokenize(after)
+  const table = lcsTable(a, b)
+  const parts: TextDiffPart[] = []
+  let i = a.length
+  let j = b.length
+  const stack: TextDiffPart[] = []
+  while (i > 0 && j > 0) {
+    if (a[i - 1] === b[j - 1]) {
+      stack.push({ type: 'equal', text: a[i - 1] })
+      i -= 1
+      j -= 1
+    } else if (table[i - 1][j] >= table[i][j - 1]) {
+      stack.push({ type: 'delete', text: a[i - 1] })
+      i -= 1
+    } else {
+      stack.push({ type: 'insert', text: b[j - 1] })
+      j -= 1
+    }
+  }
+  while (i > 0) {
+    stack.push({ type: 'delete', text: a[i - 1] })
+    i -= 1
+  }
+  while (j > 0) {
+    stack.push({ type: 'insert', text: b[j - 1] })
+    j -= 1
+  }
+  for (let k = stack.length - 1; k >= 0; k--) {
+    const part = stack[k]
+    const last = parts[parts.length - 1]
+    if (last && last.type === part.type) last.text += part.text
+    else parts.push({ ...part })
+  }
+  return parts
+}
+
+export function localProposalPreview(op: PatchOp): PatchPreview {
+  if (op.type === 'replace_text') {
+    return { op, nodeId: op.nodeId, before: op.oldText, after: op.newText }
+  }
+  if (op.type === 'update_paragraph') {
+    return { op, nodeId: op.nodeId, before: '', after: op.newText }
+  }
+  if (op.type === 'fill_table_cell') {
+    return { op, nodeId: op.nodeId ?? op.label ?? 'fill_table_cell', before: '', after: op.newText }
+  }
+  if (op.type === 'insert_paragraph') {
+    return { op, nodeId: op.afterNodeId, before: '', after: op.text }
+  }
+  if (op.type === 'delete_paragraph') {
+    return { op, nodeId: op.nodeId, before: op.nodeId, after: '' }
+  }
+  if (op.type === 'insert_image') {
+    return { op, nodeId: op.targetNodeId, before: '', after: op.caption ?? '[이미지]' }
+  }
+  if (op.type === 'append_table_row') {
+    return { op, nodeId: op.tableId, before: '', after: op.cells.join(' | ') }
+  }
+  return { op, nodeId: op.nodeIds?.[0] ?? 'drop_guides', before: '', after: '(안내 문구 제거)' }
+}
+
+export function filterSelectedOps<T>(ops: T[], selected: boolean[]): T[] {
+  return ops.filter((_, index) => selected[index] !== false)
+}
+
+export function allSelected(count: number): boolean[] {
+  return Array.from({ length: count }, () => true)
+}

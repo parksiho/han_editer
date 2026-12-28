@@ -5,14 +5,36 @@ export class HttpUrlError extends Error {
   }
 }
 
+function parseIpv4Octets(host: string): number[] | null {
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+  if (!ipv4) return null
+  const octets = ipv4.slice(1).map((part) => Number(part))
+  if (octets.some((n) => n > 255)) return null
+  return octets
+}
+
+function isLinkLocalIpv4(octets: number[]): boolean {
+  return octets[0] === 169 && octets[1] === 254
+}
+
+function mappedIpv4Octets(host: string): number[] | null {
+  const dotted = /^(?:(?:0:){5}|::)ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(host)
+  if (dotted) return parseIpv4Octets(dotted[1])
+  const hex = /^(?:(?:0:){5}|::)ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host)
+  if (!hex) return null
+  const hi = Number.parseInt(hex[1], 16)
+  const lo = Number.parseInt(hex[2], 16)
+  if (!Number.isFinite(hi) || !Number.isFinite(lo)) return null
+  return [(hi >> 8) & 255, hi & 255, (lo >> 8) & 255, lo & 255]
+}
+
 export function isBlockedMetadataHost(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
   if (host === '169.254.169.254') return true
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
-  if (!ipv4) return false
-  const octets = ipv4.slice(1).map((part) => Number(part))
-  if (octets.some((n) => n > 255)) return false
-  return octets[0] === 169 && octets[1] === 254
+  const ipv4 = parseIpv4Octets(host)
+  if (ipv4) return isLinkLocalIpv4(ipv4)
+  const mapped = mappedIpv4Octets(host)
+  return Boolean(mapped && isLinkLocalIpv4(mapped))
 }
 
 export function validateHttpBaseUrl(

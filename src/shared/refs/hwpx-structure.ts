@@ -1,6 +1,7 @@
 import type { DocumentIndex, HwpxStructuredExtract, HwpxStructuredSection, HwpxStructuredTable, IndexedTable } from '../types'
 import { loadHwpxPackage } from '../hwpx/package'
 import { indexHwpxPackage } from '../hwpx/indexer'
+import { listBinDataImages, toBinDataImageMeta } from '../hwpx/bindata'
 export { formatStructuredExtract } from './format-structure'
 
 function looksLikeHeading(text: string): boolean {
@@ -77,11 +78,14 @@ export function extractStructuredFromIndex(index: DocumentIndex, fileName?: stri
     fileName,
     sections,
     tables,
+    images: [],
     plainText: index.paragraphs.map((p) => p.text).filter(Boolean).join('\n')
   }
 }
 
 export async function extractStructuredHwpx(bytes: Buffer | Uint8Array, fileName?: string): Promise<HwpxStructuredExtract> {
   const pkg = await loadHwpxPackage(bytes)
-  return extractStructuredFromIndex(indexHwpxPackage(pkg), fileName)
+  const structured = extractStructuredFromIndex(indexHwpxPackage(pkg), fileName)
+  structured.images = listBinDataImages(pkg).map(toBinDataImageMeta)
+  return structured
 }
