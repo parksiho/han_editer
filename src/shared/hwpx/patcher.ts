@@ -1,13 +1,26 @@
-import type { CreateTableOp, DocumentChange, PatchOp, PatchPreview, SetTextStyleOp } from '../types'
+import type {
+  Alignment,
+  CreateTableOp,
+  DocumentChange,
+  PageNumberPos,
+  PatchOp,
+  PatchPreview,
+  SetAlignmentOp,
+  SetPageMarginsOp,
+  SetPageNumberOp,
+  SetTextStyleOp
+} from '../types'
 import type { HwpxPackage } from './package'
 import {
   indexHwpxPackage,
   isCellNodeId,
   isParagraphNodeId,
+  isPicNodeId,
   isTableNodeId,
   resolveCellInDoc,
   resolveFormSlotTarget,
   resolveParagraphInDoc,
+  resolvePicInDoc,
   resolveTableInDoc,
   SlotResolveError
 } from './indexer'
@@ -54,6 +67,7 @@ import {
   syncHeaderCounts,
   validateTextStylePatch
 } from './char-style'
+import { ensureAlignedParaPr, ParaStyleError, readParaAlign, validateAlignment } from './para-style'
 import type { Document as XmlDocument, Element as XmlElement } from '@xmldom/xmldom'
 
 export class PatchError extends Error {
@@ -75,6 +89,7 @@ interface ResolvedTarget {
   para?: XmlElement
   cell?: XmlElement
   table?: XmlElement
+  pic?: XmlElement
 }
 
 interface PatchBatch {
@@ -89,6 +104,17 @@ const MAX_TABLE_ROWS = 50
 const MAX_TABLE_COLS = 20
 const DEFAULT_BODY_WIDTH = 42520
 const DEFAULT_ROW_HEIGHT = 1800
+const PAGE_NUMBER_POSITIONS: readonly PageNumberPos[] = [
+  'BOTTOM_CENTER',
+  'BOTTOM_RIGHT',
+  'BOTTOM_LEFT',
+  'TOP_CENTER',
+  'TOP_RIGHT',
+  'TOP_LEFT'
+]
+const PAGE_NUMBER_FORMAT_RE = /^[A-Z][A-Z0-9_]*$/
+const MARGIN_MM_MIN = 0
+const MARGIN_MM_MAX = 100
 
 function sectionIndexFromNodeId(nodeId: string): number {
   const m = /^sec(\d+)/.exec(nodeId)
@@ -100,6 +126,30 @@ function sectionPathFromNodeId(pkg: HwpxPackage, nodeId: string): string {
   const path = `Contents/section${idx}.xml`
   if (!pkg.get(path)) throw new PatchError(`구역 XML이 없습니다: ${path}`)
   return path
+}
+
+function normalizeSectionIndex(value: unknown): number {
+  if (value === undefined) return 0
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new PatchError(`sectionIndex 는 0 이상의 정수여야 합니다: ${String(value)}`)
+  }
+  return value
+}
+
+function sectionPathFromIndex(pkg: HwpxPackage, sectionIndex: unknown): string {
+  const idx = normalizeSectionIndex(sectionIndex)
+  const path = `Contents/section${idx}.xml`
+  if (!pkg.get(path)) throw new PatchError(`구역 XML이 없습니다: ${path}`)
+  return path
+}
+
+function isSectionScopedOp(op: PatchOp): op is SetPageNumberOp | SetPageMarginsOp {
+  return op.type === 'set_page_number' || op.type === 'set_page_margins'
+}
+
+function sectionTargetNodeId(sectionPath: string): string {
+  const idx = Number(/section(\d+)\.xml$/i.exec(sectionPath)?.[1] ?? '0')
+  return `sec${idx}:section`
 }
 
 export function normalizePatchOp(raw: PatchOp | Record<string, unknown>): PatchOp {
@@ -120,6 +170,7 @@ function targetNodeId(op: PatchOp): string | null {
   if (op.type === 'append_table_row') return op.tableId
   if (op.type === 'drop_guides') return op.nodeIds?.[0] ?? null
   if (op.type === 'fill_table_cell') return op.nodeId ?? null
+  if (op.type === 'set_page_number' || op.type === 'set_page_margins') return null
   return 'nodeId' in op ? op.nodeId : null
 }
 
@@ -174,6 +225,9 @@ function resolveTarget(batch: PatchBatch, nodeId: string): ResolvedTarget {
   if (isTableNodeId(nodeId)) {
     return { nodeId, sectionPath, table: wrapResolve(() => resolveTableInDoc(session.doc, nodeId)) }
   }
+  if (isPicNodeId(nodeId)) {
+    return { nodeId, sectionPath, pic: wrapResolve(() => resolvePicInDoc(session.doc, nodeId)) }
+  }
   if (!isParagraphNodeId(nodeId)) {
     throw new PatchError(`요청한 nodeId가 문서에 없거나 형식이 올바르지 않습니다: ${nodeId}`)
   }
@@ -209,6 +263,11 @@ function resolveOpTarget(batch: PatchBatch, op: PatchOp): ResolvedTarget {
     }
     return resolveTarget(batch, nodeId)
   }
+  if (isSectionScopedOp(op)) {
+    const sectionPath = sectionPathFromIndex(batch.pkg, op.sectionIndex)
+    sessionFor(batch, sectionPath)
+    return { nodeId: sectionTargetNodeId(sectionPath), sectionPath }
+  }
   const nodeId = targetNodeId(op)
   if (!nodeId) throw new PatchError('패치 대상 nodeId가 없습니다.')
   if (op.type === 'create_table') return resolveCreateTableAnchor(batch, nodeId)
@@ -218,6 +277,10 @@ function resolveOpTarget(batch: PatchBatch, op: PatchOp): ResolvedTarget {
 function openBatch(pkg: HwpxPackage, ops: PatchOp[]): PatchBatch {
   const batch: PatchBatch = { pkg, sessions: new Map(), targets: [], headerDirty: false }
   for (const op of ops) {
+    if (isSectionScopedOp(op)) {
+      sessionFor(batch, sectionPathFromIndex(pkg, op.sectionIndex))
+      continue
+    }
     const nodeId = targetNodeId(op)
     if (nodeId && /^sec\d+/.test(nodeId)) sessionFor(batch, sectionPathFromNodeId(pkg, nodeId))
     else sessionFor(batch, firstSectionPath(pkg))
@@ -263,8 +326,8 @@ function liveSectionXml(batch: PatchBatch, sectionPath: string): string {
 }
 
 function requireAttached(target: ResolvedTarget, doc: XmlDocument): void {
-  if (target.nodeId === 'drop_guides') return
-  const el = target.para ?? target.cell ?? target.table
+  if (target.nodeId === 'drop_guides' || target.nodeId.endsWith(':section')) return
+  const el = target.para ?? target.cell ?? target.table ?? target.pic
   if (!el || !isAttached(el, doc)) {
     throw new PatchError(`대상 노드가 이미 삭제되었습니다: ${target.nodeId}`)
   }
@@ -439,7 +502,8 @@ function currentTargetText(target: ResolvedTarget): string {
   if (target.cell) return cellDirectText(target.cell)
   if (target.para) return paragraphDirectText(target.para)
   if (target.table) return `table:${target.nodeId}`
-  if (target.nodeId === 'drop_guides') return ''
+  if (target.pic) return `pic:${target.nodeId}`
+  if (target.nodeId === 'drop_guides' || target.nodeId.endsWith(':section')) return ''
   throw new PatchError(`대상 노드를 찾을 수 없습니다: ${target.nodeId}`)
 }
 
@@ -559,7 +623,285 @@ function previewResolvedOp(batch: PatchBatch, op: PatchOp, target: ResolvedTarge
   if (op.type === 'create_table') {
     return previewCreateTable(target, op)
   }
+  if (op.type === 'set_page_number') {
+    return previewSetPageNumber(batch, target, op)
+  }
+  if (op.type === 'set_alignment') {
+    return previewSetAlignment(batch, target, op)
+  }
+  if (op.type === 'set_page_margins') {
+    return previewSetPageMargins(batch, target, op)
+  }
   throw new PatchError('지원하지 않는 패치입니다.')
+}
+
+function wrapParaStyleError<T>(fn: () => T): T {
+  try {
+    return fn()
+  } catch (error) {
+    if (error instanceof ParaStyleError) throw new PatchError(error.message)
+    throw error
+  }
+}
+
+function mmToPageHwp(mm: number): number {
+  return Math.round(mm * 283.465)
+}
+
+function requireMarginMm(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new PatchError(`${label} 는 유한한 숫자여야 합니다: ${String(value)}`)
+  }
+  if (value < MARGIN_MM_MIN || value > MARGIN_MM_MAX) {
+    throw new PatchError(`${label} 는 ${MARGIN_MM_MIN}~${MARGIN_MM_MAX}mm 범위여야 합니다: ${value}`)
+  }
+  return value
+}
+
+function summarizePageNumber(pageNum: XmlElement | null): string {
+  if (!pageNum) return '(페이지 번호 없음)'
+  return `pos=${attr(pageNum, 'pos', 'BOTTOM_CENTER')}; formatType=${attr(pageNum, 'formatType', 'DIGIT')}; sideChar=${attr(pageNum, 'sideChar', '')}`
+}
+
+function findSectionPageNum(doc: XmlDocument): XmlElement | null {
+  return descendants(doc, 'pageNum')[0] ?? null
+}
+
+function validatePageNumberOp(op: SetPageNumberOp): {
+  enabled: boolean
+  pos?: PageNumberPos
+  formatType?: string
+  sideChar?: string
+} {
+  if (op.enabled !== undefined && typeof op.enabled !== 'boolean') {
+    throw new PatchError(`enabled 는 boolean 이어야 합니다: ${String(op.enabled)}`)
+  }
+  const enabled = op.enabled !== false
+  if (!enabled) return { enabled: false }
+  if (op.pos !== undefined && !(PAGE_NUMBER_POSITIONS as readonly string[]).includes(op.pos)) {
+    throw new PatchError(`pos 가 올바르지 않습니다: ${String(op.pos)}`)
+  }
+  if (op.formatType !== undefined) {
+    if (typeof op.formatType !== 'string' || !PAGE_NUMBER_FORMAT_RE.test(op.formatType)) {
+      throw new PatchError(`formatType 이 올바르지 않습니다: ${String(op.formatType)}`)
+    }
+  }
+  if (op.sideChar !== undefined && typeof op.sideChar !== 'string') {
+    throw new PatchError(`sideChar 는 문자열이어야 합니다: ${String(op.sideChar)}`)
+  }
+  return {
+    enabled: true,
+    pos: op.pos,
+    formatType: op.formatType,
+    sideChar: op.sideChar
+  }
+}
+
+function applyPageNumAttrs(pageNum: XmlElement, patch: { pos?: PageNumberPos; formatType?: string; sideChar?: string }, inserting: boolean): void {
+  pageNum.setAttribute('pos', patch.pos ?? (inserting ? 'BOTTOM_CENTER' : attr(pageNum, 'pos', 'BOTTOM_CENTER')))
+  pageNum.setAttribute('formatType', patch.formatType ?? (inserting ? 'DIGIT' : attr(pageNum, 'formatType', 'DIGIT')))
+  pageNum.setAttribute('sideChar', patch.sideChar ?? (inserting ? '' : attr(pageNum, 'sideChar', '')))
+}
+
+function firstSectionRun(doc: XmlDocument): XmlElement {
+  const para = descendants(doc, 'p').find((p) => !ancestor(p, 'header') && !ancestor(p, 'footer') && !ancestor(p, 'tc'))
+  if (!para) throw new PatchError('구역에 본문 문단이 없습니다.')
+  const run = directRuns(para)[0]
+  if (!run) throw new PatchError('구역 첫 문단에 hp:run이 없습니다.')
+  return run
+}
+
+function insertPageNumber(doc: XmlDocument, patch: { pos?: PageNumberPos; formatType?: string; sideChar?: string }): XmlElement {
+  const run = firstSectionRun(doc)
+  const ctrl = doc.createElement('hp:ctrl')
+  const pageNum = doc.createElement('hp:pageNum')
+  applyPageNumAttrs(pageNum, patch, true)
+  ctrl.appendChild(pageNum)
+  const ctrls = childElements(run, 'ctrl')
+  const lastCtrl = ctrls[ctrls.length - 1]
+  const secPr = childElements(run, 'secPr')[0]
+  if (lastCtrl) insertAfter(lastCtrl, ctrl)
+  else if (secPr) insertAfter(secPr, ctrl)
+  else if (run.firstChild) run.insertBefore(ctrl, run.firstChild)
+  else run.appendChild(ctrl)
+  return pageNum
+}
+
+function removePageNumbers(doc: XmlDocument): void {
+  for (const pageNum of descendants(doc, 'pageNum')) {
+    const ctrl = ancestor(pageNum, 'ctrl')
+    pageNum.parentNode?.removeChild(pageNum)
+    if (ctrl && childElements(ctrl).length === 0 && !(ctrl.textContent ?? '').trim()) {
+      ctrl.parentNode?.removeChild(ctrl)
+    }
+  }
+}
+
+function previewSetPageNumber(batch: PatchBatch, target: ResolvedTarget, op: SetPageNumberOp): PatchPreview {
+  const patch = validatePageNumberOp(op)
+  const session = sessionFor(batch, target.sectionPath)
+  const before = summarizePageNumber(findSectionPageNum(session.doc))
+  if (!patch.enabled) return { op, nodeId: target.nodeId, before, after: '(페이지 번호 없음)' }
+  const current = findSectionPageNum(session.doc)
+  const after = [
+    `pos=${patch.pos ?? (current ? attr(current, 'pos', 'BOTTOM_CENTER') : 'BOTTOM_CENTER')}`,
+    `formatType=${patch.formatType ?? (current ? attr(current, 'formatType', 'DIGIT') : 'DIGIT')}`,
+    `sideChar=${patch.sideChar ?? (current ? attr(current, 'sideChar', '') : '')}`
+  ].join('; ')
+  return { op, nodeId: target.nodeId, before, after }
+}
+
+function applySetPageNumber(batch: PatchBatch, target: ResolvedTarget, op: SetPageNumberOp): DocumentChange {
+  const patch = validatePageNumberOp(op)
+  const session = sessionFor(batch, target.sectionPath)
+  const before = summarizePageNumber(findSectionPageNum(session.doc))
+  if (!patch.enabled) {
+    removePageNumbers(session.doc)
+    return { nodeId: target.nodeId, kind: 'deleted', before, after: '(페이지 번호 없음)' }
+  }
+  const existing = descendants(session.doc, 'pageNum')
+  if (existing.length > 0) {
+    for (const pageNum of existing) applyPageNumAttrs(pageNum, patch, false)
+  } else {
+    insertPageNumber(session.doc, patch)
+  }
+  return { nodeId: target.nodeId, kind: existing.length > 0 ? 'modified' : 'added', before, after: summarizePageNumber(findSectionPageNum(session.doc)) }
+}
+
+function alignmentTargetParagraphs(target: ResolvedTarget): XmlElement[] {
+  if (target.cell) {
+    const paras = cellDirectParagraphs(target.cell)
+    if (paras.length === 0) throw new PatchError(`셀에 문단이 없습니다: ${target.nodeId}`)
+    return paras
+  }
+  if (target.para) return [target.para]
+  throw new PatchError(`정렬 대상 문단/셀을 찾을 수 없습니다: ${target.nodeId}`)
+}
+
+function objectPos(el: XmlElement): XmlElement {
+  const existing = childElements(el, 'pos')[0]
+  if (existing) return existing
+  const doc = el.ownerDocument
+  if (!doc) throw new PatchError('개체의 문서를 확인할 수 없습니다.')
+  const pos = doc.createElement('hp:pos')
+  pos.setAttribute('treatAsChar', '0')
+  pos.setAttribute('affectLSpacing', '0')
+  pos.setAttribute('flowWithText', '1')
+  pos.setAttribute('allowOverlap', '0')
+  pos.setAttribute('holdAnchorAndSO', '0')
+  pos.setAttribute('vertRelTo', 'PARA')
+  pos.setAttribute('horzRelTo', 'PARA')
+  pos.setAttribute('vertAlign', 'TOP')
+  pos.setAttribute('horzAlign', 'LEFT')
+  pos.setAttribute('vertOffset', '0')
+  pos.setAttribute('horzOffset', '0')
+  el.appendChild(pos)
+  return pos
+}
+
+function wrappingParagraph(el: XmlElement): XmlElement {
+  const para = ancestor(el, 'p')
+  if (!para) throw new PatchError('개체를 포함한 문단을 찾을 수 없습니다.')
+  return para
+}
+
+function applyParaAlignment(batch: PatchBatch, paras: XmlElement[], alignment: Alignment): void {
+  const header = headerDocFor(batch)
+  const headerBefore = serializeHeaderXml(header)
+  const cache = new Map<string, string>()
+  for (const para of paras) {
+    const sourceId = attr(para, 'paraPrIDRef', '0')
+    let nextId = cache.get(sourceId)
+    if (!nextId) {
+      nextId = wrapParaStyleError(() => ensureAlignedParaPr(header, sourceId, alignment)).id
+      cache.set(sourceId, nextId)
+    }
+    para.setAttribute('paraPrIDRef', nextId)
+    stripLineseg(para)
+  }
+  if (serializeHeaderXml(header) !== headerBefore) batch.headerDirty = true
+}
+
+function previewSetAlignment(batch: PatchBatch, target: ResolvedTarget, op: SetAlignmentOp): PatchPreview {
+  const alignment = wrapParaStyleError(() => validateAlignment(op.alignment))
+  if (target.table || target.pic) {
+    const el = target.table ?? target.pic!
+    const pos = childElements(el, 'pos')[0]
+    const before = pos ? attr(pos, 'horzAlign', 'LEFT') : 'LEFT'
+    return { op, nodeId: op.nodeId, before: `horzAlign=${before}`, after: `horzAlign=${alignment}` }
+  }
+  const header = headerDocFor(batch)
+  const paras = alignmentTargetParagraphs(target)
+  const before = wrapParaStyleError(() => readParaAlign(header, attr(paras[0], 'paraPrIDRef', '0')))
+  return { op, nodeId: op.nodeId, before: `align=${before || '?'}`, after: `align=${alignment}` }
+}
+
+function applySetAlignment(batch: PatchBatch, target: ResolvedTarget, op: SetAlignmentOp): DocumentChange {
+  const alignment = wrapParaStyleError(() => validateAlignment(op.alignment))
+  if (target.table || target.pic) {
+    const el = target.table ?? target.pic!
+    const pos = objectPos(el)
+    const before = attr(pos, 'horzAlign', 'LEFT')
+    pos.setAttribute('horzAlign', alignment)
+    if (attr(pos, 'treatAsChar') === '1') {
+      applyParaAlignment(batch, [wrappingParagraph(el)], alignment)
+    }
+    return { nodeId: op.nodeId, kind: 'modified', before: `horzAlign=${before}`, after: `horzAlign=${alignment}` }
+  }
+  const header = headerDocFor(batch)
+  const paras = alignmentTargetParagraphs(target)
+  const before = wrapParaStyleError(() => readParaAlign(header, attr(paras[0], 'paraPrIDRef', '0')))
+  applyParaAlignment(batch, paras, alignment)
+  return { nodeId: op.nodeId, kind: 'modified', before: `align=${before || '?'}`, after: `align=${alignment}` }
+}
+
+function sectionMarginEl(doc: XmlDocument): XmlElement {
+  const pagePr = descendants(doc, 'pagePr')[0]
+  const margin = pagePr ? childElements(pagePr, 'margin')[0] : descendants(doc, 'margin')[0]
+  if (!margin) throw new PatchError('구역에 hp:margin 이 없습니다.')
+  return margin
+}
+
+function summarizeMargins(margin: XmlElement): string {
+  return ['top', 'bottom', 'left', 'right', 'header', 'footer']
+    .map((key) => `${key}=${attr(margin, key, '0')}`)
+    .join('; ')
+}
+
+function validatePageMarginsOp(op: SetPageMarginsOp): Partial<Record<'top' | 'bottom' | 'left' | 'right' | 'header' | 'footer', number>> {
+  const next: Partial<Record<'top' | 'bottom' | 'left' | 'right' | 'header' | 'footer', number>> = {}
+  if (op.topMm !== undefined) next.top = mmToPageHwp(requireMarginMm(op.topMm, 'topMm'))
+  if (op.bottomMm !== undefined) next.bottom = mmToPageHwp(requireMarginMm(op.bottomMm, 'bottomMm'))
+  if (op.leftMm !== undefined) next.left = mmToPageHwp(requireMarginMm(op.leftMm, 'leftMm'))
+  if (op.rightMm !== undefined) next.right = mmToPageHwp(requireMarginMm(op.rightMm, 'rightMm'))
+  if (op.headerMm !== undefined) next.header = mmToPageHwp(requireMarginMm(op.headerMm, 'headerMm'))
+  if (op.footerMm !== undefined) next.footer = mmToPageHwp(requireMarginMm(op.footerMm, 'footerMm'))
+  if (Object.keys(next).length === 0) throw new PatchError('set_page_margins 에는 변경할 여백이 하나 이상 필요합니다.')
+  return next
+}
+
+function previewSetPageMargins(batch: PatchBatch, target: ResolvedTarget, op: SetPageMarginsOp): PatchPreview {
+  const patch = validatePageMarginsOp(op)
+  const session = sessionFor(batch, target.sectionPath)
+  const margin = sectionMarginEl(session.doc)
+  const after = { ...Object.fromEntries(['top', 'bottom', 'left', 'right', 'header', 'footer'].map((key) => [key, attr(margin, key, '0')])), ...Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, String(v)])) }
+  return {
+    op,
+    nodeId: target.nodeId,
+    before: summarizeMargins(margin),
+    after: ['top', 'bottom', 'left', 'right', 'header', 'footer'].map((key) => `${key}=${after[key]}`).join('; ')
+  }
+}
+
+function applySetPageMargins(batch: PatchBatch, target: ResolvedTarget, op: SetPageMarginsOp): DocumentChange {
+  const patch = validatePageMarginsOp(op)
+  const session = sessionFor(batch, target.sectionPath)
+  const margin = sectionMarginEl(session.doc)
+  const before = summarizeMargins(margin)
+  for (const [key, value] of Object.entries(patch)) {
+    margin.setAttribute(key, String(value))
+  }
+  return { nodeId: target.nodeId, kind: 'modified', before, after: summarizeMargins(margin) }
 }
 
 function wrapStyleError<T>(fn: () => T): T {
@@ -1178,6 +1520,9 @@ function applyResolvedOp(batch: PatchBatch, op: PatchOp, target: ResolvedTarget)
   else if (op.type === 'drop_guides') change = applyDropGuides(batch, op)
   else if (op.type === 'set_text_style') change = applySetTextStyle(batch, target, op)
   else if (op.type === 'create_table') change = applyCreateTable(batch, target, op)
+  else if (op.type === 'set_page_number') change = applySetPageNumber(batch, target, op)
+  else if (op.type === 'set_alignment') change = applySetAlignment(batch, target, op)
+  else if (op.type === 'set_page_margins') change = applySetPageMargins(batch, target, op)
   else throw new PatchError(`지원하지 않는 패치입니다: ${(op as PatchOp).type}`)
   session.dirty = true
   return change

@@ -64,14 +64,25 @@ export function validateTextStylePatch(patch: TextStylePatch): TextStylePatch {
     next.fontName = name
   }
   if (patch.fontSizePt !== undefined) {
-    if (typeof patch.fontSizePt !== 'number' || !Number.isFinite(patch.fontSizePt) || patch.fontSizePt <= 0) {
-      throw new CharStyleError(`fontSizePt 는 양수여야 합니다: ${String(patch.fontSizePt)}`)
+    if (typeof patch.fontSizePt !== 'number' || !Number.isFinite(patch.fontSizePt) || patch.fontSizePt < 1 || patch.fontSizePt > 200) {
+      throw new CharStyleError(`fontSizePt 는 1~200 범위여야 합니다: ${String(patch.fontSizePt)}`)
     }
     next.fontSizePt = patch.fontSizePt
   }
-  if (patch.bold !== undefined) next.bold = Boolean(patch.bold)
-  if (patch.italic !== undefined) next.italic = Boolean(patch.italic)
-  if (patch.underline !== undefined) next.underline = Boolean(patch.underline)
+  if (patch.bold !== undefined) {
+    if (typeof patch.bold !== 'boolean') throw new CharStyleError(`bold 는 boolean 이어야 합니다: ${String(patch.bold)}`)
+    next.bold = patch.bold
+  }
+  if (patch.italic !== undefined) {
+    if (typeof patch.italic !== 'boolean') throw new CharStyleError(`italic 는 boolean 이어야 합니다: ${String(patch.italic)}`)
+    next.italic = patch.italic
+  }
+  if (patch.underline !== undefined) {
+    if (typeof patch.underline !== 'boolean') {
+      throw new CharStyleError(`underline 는 boolean 이어야 합니다: ${String(patch.underline)}`)
+    }
+    next.underline = patch.underline
+  }
   if (patch.textColor !== undefined) {
     if (!TEXT_COLOR_RE.test(patch.textColor)) {
       throw new CharStyleError(`textColor 는 #RRGGBB 형식이어야 합니다: ${patch.textColor}`)
@@ -310,4 +321,6 @@ export function syncHeaderCounts(doc: XmlDocument): void {
   }
   const props = descendants(doc, 'charProperties')[0]
   if (props) syncItemCnt(props, 'charPr', 'itemCnt')
+  const paraProps = descendants(doc, 'paraProperties')[0]
+  if (paraProps) syncItemCnt(paraProps, 'paraPr', 'itemCnt')
 }

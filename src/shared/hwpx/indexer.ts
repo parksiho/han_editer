@@ -16,6 +16,10 @@ export function tableNodeId(sectionIdx: number, ordinal: number): string {
   return `sec${sectionIdx}:tblord:${ordinal}`
 }
 
+export function picNodeId(sectionIdx: number, ordinal: number): string {
+  return `sec${sectionIdx}:picord:${ordinal}`
+}
+
 function firstCharPr(para: XmlElement): string {
   const runs = descendants(para, 'run')
   for (const run of runs) {
@@ -175,6 +179,10 @@ export function isTableNodeId(nodeId: string): boolean {
   return /^sec\d+:tblord:\d+$/.test(nodeId)
 }
 
+export function isPicNodeId(nodeId: string): boolean {
+  return /^sec\d+:picord:\d+$/.test(nodeId)
+}
+
 export class SlotResolveError extends Error {
   readonly code: 'missing' | 'ambiguous' | 'invalid'
   readonly query: string
@@ -262,6 +270,15 @@ export function resolveTableInDoc(doc: XmlDocument, tableId: string): XmlElement
   const table = tables[Number(match[2])]
   if (!table) throw new Error(`표를 찾을 수 없습니다: ${tableId}`)
   return table
+}
+
+export function resolvePicInDoc(doc: XmlDocument, picId: string): XmlElement {
+  const match = /^sec(\d+):picord:(\d+)$/.exec(picId)
+  if (!match) throw new Error(`그림 nodeId 형식이 올바르지 않습니다: ${picId}`)
+  const pics = descendants(doc, 'pic')
+  const pic = pics[Number(match[2])]
+  if (!pic) throw new Error(`그림을 찾을 수 없습니다: ${picId}`)
+  return pic
 }
 
 export function resolveParagraph(sectionXml: string, sectionPath: string, nodeId: string): XmlElement {
