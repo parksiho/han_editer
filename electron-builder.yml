@@ -3,22 +3,46 @@ productName: HWP AI Editor
 copyright: Copyright (c) 2026 han_editer contributors
 directories:
   output: release
-  buildResources: resources
+  buildResources: build
 files:
   - out/**/*
   - package.json
 asar: true
 asarUnpack:
   - "**/*.wasm"
+icon: build/icon.png
 mac:
   target:
-    - dmg
+    - target: dmg
+      arch:
+        - arm64
+        - x64
   category: public.app-category.productivity
-  artifactName: ${productName}-${version}-mac.${ext}
+  artifactName: ${productName}-${version}-mac-${arch}.${ext}
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  icon: build/icon.png
+  extendInfo:
+    NSCameraUsageDescription: 참고 이미지 촬영과 화면 기반 자료 첨부에 카메라를 사용할 수 있습니다.
+    NSMicrophoneUsageDescription: 화면 기록 시 시스템 오디오 권한 안내에 사용됩니다.
+    NSScreenCaptureUsageDescription: 참고 자료로 화면을 캡처하기 위해 화면 기록 권한이 필요합니다.
 win:
   target:
     - nsis
   artifactName: ${productName}-${version}-win.${ext}
+  icon: build/icon.png
+  fileAssociations:
+    - ext: hwpx
+      name: HWPX Document
+      description: 한글 HWPX 문서
+      role: Editor
+    - ext: hwp
+      name: HWP Document
+      description: 한글 HWP 문서
+      role: Editor
 nsis:
   oneClick: false
+  perMachine: false
   allowToChangeInstallationDirectory: true

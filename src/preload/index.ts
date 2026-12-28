@@ -1,9 +1,10 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AiSettings, PatchOp } from '../shared/types'
+import type { AiSettings, HwpxStructuredExtract, PatchOp, PromptTemplate } from '../shared/types'
 
 const api = {
   openDocument: () => ipcRenderer.invoke('dialog:openDocument'),
   saveDocument: () => ipcRenderer.invoke('document:save'),
+  setDirty: (dirty: boolean) => ipcRenderer.invoke('document:setDirty', dirty),
   applyOps: (ops: PatchOp[]) => ipcRenderer.invoke('document:applyOps', ops),
   previewOps: (ops: PatchOp[]) => ipcRenderer.invoke('document:previewOps', ops),
   undo: () => ipcRenderer.invoke('document:undo'),
@@ -18,6 +19,7 @@ const api = {
   toggleProjectFile: (projectId: string, fileId: string, enabled: boolean) => ipcRenderer.invoke('projects:toggleFile', projectId, fileId, enabled),
   removeProjectFile: (projectId: string, fileId: string) => ipcRenderer.invoke('projects:removeFile', projectId, fileId),
   projectContext: (projectId: string) => ipcRenderer.invoke('projects:context', projectId),
+  projectStructured: (projectId: string) => ipcRenderer.invoke('projects:structured', projectId) as Promise<HwpxStructuredExtract[]>,
   addProjectImage: (projectId: string, payload: { base64: string; mimeType: string; name: string; source: 'capture' | 'upload' | 'clipboard' }) =>
     ipcRenderer.invoke('projects:addImage', projectId, payload),
   readProjectImage: (projectId: string, imageId: string) => ipcRenderer.invoke('projects:readImage', projectId, imageId),
@@ -26,8 +28,15 @@ const api = {
   captureScreen: () => ipcRenderer.invoke('capture:screen'),
   pickImage: () => ipcRenderer.invoke('image:pick'),
   clipboardImage: () => ipcRenderer.invoke('image:clipboard'),
-  chat: (payload: { messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>; projectId?: string }) =>
-    ipcRenderer.invoke('ai:chat', payload),
+  listPromptTemplates: () => ipcRenderer.invoke('promptTemplates:list') as Promise<PromptTemplate[]>,
+  savePromptTemplate: (payload: { id?: string; name: string; body: string }) => ipcRenderer.invoke('promptTemplates:save', payload),
+  deletePromptTemplate: (id: string) => ipcRenderer.invoke('promptTemplates:delete', id),
+  chat: (payload: {
+    messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
+    projectId?: string
+    presetId?: string
+    migratePrior?: boolean
+  }) => ipcRenderer.invoke('ai:chat', payload),
   onAiChunk: (handler: (chunk: unknown) => void) => {
     const listener = (_event: unknown, chunk: unknown) => handler(chunk)
     ipcRenderer.on('ai:chunk', listener)

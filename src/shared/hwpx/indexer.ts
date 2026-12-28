@@ -171,6 +171,60 @@ export function isCellNodeId(nodeId: string): boolean {
   return /^sec\d+:tblord:\d+:r\d+c\d+$/.test(nodeId)
 }
 
+export function isTableNodeId(nodeId: string): boolean {
+  return /^sec\d+:tblord:\d+$/.test(nodeId)
+}
+
+export class SlotResolveError extends Error {
+  readonly code: 'missing' | 'ambiguous' | 'invalid'
+  readonly query: string
+  readonly candidates: string[]
+
+  constructor(code: 'missing' | 'ambiguous' | 'invalid', query: string, candidates: string[], message: string) {
+    super(message)
+    this.name = 'SlotResolveError'
+    this.code = code
+    this.query = query
+    this.candidates = candidates
+  }
+}
+
+export function resolveFormSlotTarget(
+  index: DocumentIndex,
+  query: { nodeId?: string; label?: string }
+): string {
+  const nodeId = query.nodeId?.trim()
+  const label = query.label?.trim()
+
+  if (nodeId && (isCellNodeId(nodeId) || isParagraphNodeId(nodeId) || isTableNodeId(nodeId))) {
+    const exists =
+      index.cells.some((c) => c.nodeId === nodeId) ||
+      index.paragraphs.some((p) => p.nodeId === nodeId) ||
+      index.tables.some((t) => t.nodeId === nodeId)
+    if (!exists) {
+      throw new SlotResolveError('missing', nodeId, [], `요청한 nodeId가 문서에 없습니다: ${nodeId}`)
+    }
+    return nodeId
+  }
+
+  const needle = (label || nodeId || '').trim()
+  if (!needle) {
+    throw new SlotResolveError('invalid', '', [], '슬롯을 지정하려면 고유한 nodeId 또는 유일한 라벨이 필요합니다.')
+  }
+
+  const matches = index.formSlots.filter((slot) => slot.labelText === needle || slot.slotId === needle || slot.targetNodeId === needle)
+  if (matches.length === 1) return matches[0].targetNodeId
+  if (matches.length === 0) {
+    throw new SlotResolveError('missing', needle, [], `라벨/슬롯을 찾지 못했습니다: ${needle}`)
+  }
+  throw new SlotResolveError(
+    'ambiguous',
+    needle,
+    matches.map((slot) => `${slot.slotId} -> ${slot.targetNodeId}`),
+    `라벨/슬롯이 여러 개와 일치해 대상을 확정할 수 없습니다: ${needle} (${matches.map((slot) => slot.targetNodeId).join(', ')})`
+  )
+}
+
 export function resolveParagraphInDoc(doc: XmlDocument, sectionPath: string, nodeId: string): XmlElement {
   const sectionIdx = sectionIndexFromPath(sectionPath)
   const match = /^sec(\d+):pord:(\d+)$/.exec(nodeId)
@@ -192,11 +246,22 @@ export function resolveCellInDoc(doc: XmlDocument, nodeId: string): XmlElement {
   const table = descendants(doc, 'tbl')[Number(match[2])]
   if (!table) throw new Error(`표를 찾을 수 없습니다: ${nodeId}`)
   const cells = descendants(table, 'tc').filter((tc) => ancestor(tc, 'tbl') === table)
-  for (const cell of cells) {
+  const hits = cells.filter((cell) => {
     const addr = descendants(cell, 'cellAddr')[0]
-    if (addr && attr(addr, 'rowAddr') === match[3] && attr(addr, 'colAddr') === match[4]) return cell
-  }
-  throw new Error(`셀 DOM을 확인할 수 없습니다: ${nodeId}`)
+    return Boolean(addr && attr(addr, 'rowAddr') === match[3] && attr(addr, 'colAddr') === match[4])
+  })
+  if (hits.length === 1) return hits[0]
+  if (hits.length === 0) throw new Error(`셀 DOM을 확인할 수 없습니다: ${nodeId}`)
+  throw new Error(`셀 주소가 중복되어 대상을 확정할 수 없습니다: ${nodeId}`)
+}
+
+export function resolveTableInDoc(doc: XmlDocument, tableId: string): XmlElement {
+  const match = /^sec(\d+):tblord:(\d+)$/.exec(tableId)
+  if (!match) throw new Error(`표 nodeId 형식이 올바르지 않습니다: ${tableId}`)
+  const tables = descendants(doc, 'tbl')
+  const table = tables[Number(match[2])]
+  if (!table) throw new Error(`표를 찾을 수 없습니다: ${tableId}`)
+  return table
 }
 
 export function resolveParagraph(sectionXml: string, sectionPath: string, nodeId: string): XmlElement {

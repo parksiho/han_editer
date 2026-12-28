@@ -7,6 +7,8 @@ export type PatchOpType =
   | 'insert_paragraph'
   | 'delete_paragraph'
   | 'insert_image'
+  | 'append_table_row'
+  | 'drop_guides'
 
 export interface ReplaceTextOp {
   type: 'replace_text'
@@ -23,7 +25,8 @@ export interface UpdateParagraphOp {
 
 export interface FillTableCellOp {
   type: 'fill_table_cell'
-  nodeId: string
+  nodeId?: string
+  label?: string
   newText: string
 }
 
@@ -48,6 +51,19 @@ export interface InsertImageOp {
   caption?: string
 }
 
+export interface AppendTableRowOp {
+  type: 'append_table_row'
+  tableId: string
+  templateRowIndex?: number
+  cells: string[]
+}
+
+export interface DropGuidesOp {
+  type: 'drop_guides'
+  nodeIds?: string[]
+  mode?: 'auto' | 'explicit'
+}
+
 export type PatchOp =
   | ReplaceTextOp
   | UpdateParagraphOp
@@ -55,6 +71,8 @@ export type PatchOp =
   | InsertParagraphOp
   | DeleteParagraphOp
   | InsertImageOp
+  | AppendTableRowOp
+  | DropGuidesOp
 
 export interface IndexedParagraph {
   nodeId: string
@@ -145,6 +163,34 @@ export interface AiSettings {
   ollamaModel: string
 }
 
+export interface HwpxStructuredSection {
+  heading: string
+  paragraphs: string[]
+}
+
+export interface HwpxStructuredTable {
+  tableId: string
+  headers: string[]
+  rows: string[][]
+  keyValues: Array<{ key: string; value: string }>
+}
+
+export interface HwpxStructuredExtract {
+  fileName?: string
+  sections: HwpxStructuredSection[]
+  tables: HwpxStructuredTable[]
+  plainText: string
+}
+
+export interface PromptTemplate {
+  id: string
+  name: string
+  body: string
+  builtin?: boolean
+  createdAt: string
+  updatedAt: string
+}
+
 export interface ReferenceFileMeta {
   id: string
   name: string
@@ -153,6 +199,7 @@ export interface ReferenceFileMeta {
   addedAt: string
   textPath: string
   sourcePath: string
+  structuredPath?: string
 }
 
 export interface ReferenceImageMeta {
@@ -195,3 +242,12 @@ export const HWP_VIEW_ONLY_NOTICE =
 
 export const SCREEN_PERMISSION_GUIDE =
   '시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 앱 권한을 허용한 뒤 앱을 재시작해 주세요.'
+
+export const FILE_LOCK_SAVE_ERROR =
+  '파일이 한컴오피스 한/글 등 다른 프로그램에서 열려 있어 저장할 수 없습니다. 다른 프로그램에서 파일을 닫은 뒤 다시 저장해 주세요.'
+
+export const BUILTIN_PROMPT_PRESET_IDS = {
+  default: 'builtin-default',
+  koreanBullet: 'builtin-korean-bullet',
+  migratePrior: 'builtin-migrate-prior'
+} as const
