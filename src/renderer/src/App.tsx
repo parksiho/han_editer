@@ -4,10 +4,25 @@ import { BUILTIN_PROMPT_PRESET_IDS, DEFAULT_AI_SETTINGS } from '../../shared/typ
 import { DiffNavigator, findTextPage, highlightColor } from '../../shared/diff/navigator'
 import { extractPatchOpsFromText } from '../../shared/ai/providers'
 import { isAllowedOllamaBaseUrl } from '../../shared/ai/ollama-url'
+import { isAllowedHttpBaseUrl } from '../../shared/ai/http-url'
 import { renderDocumentPages } from './rhwp-viewer'
 
 type ChatItem = { role: 'user' | 'assistant'; content: string }
 type Proposal = { ops: PatchOp[]; raw: string }
+type LastChatRequest = {
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>
+  migratePrior: boolean
+  userText: string
+}
+
+function modelField(provider: AiSettings['provider']): keyof AiSettings {
+  if (provider === 'anthropic') return 'anthropicModel'
+  if (provider === 'xai') return 'xaiModel'
+  if (provider === 'gemini') return 'geminiModel'
+  if (provider === 'ollama') return 'ollamaModel'
+  if (provider === 'openai-compat') return 'customModel'
+  return 'openaiModel'
+}
 
 function b64ToBytes(b64: string): Uint8Array {
   const bin = atob(b64)
@@ -42,7 +57,9 @@ export default function App() {
   const [permGuide, setPermGuide] = useState('')
   const [settings, setSettings] = useState<AiSettings>(DEFAULT_AI_SETTINGS)
   const [keys, setKeys] = useState<Record<string, string>>({})
-  const [ollamaModels, setOllamaModels] = useState<string[]>([])
+  const [models, setModels] = useState<string[]>([])
+  const [modelListError, setModelListError] = useState('')
+  const [connectionStatus, setConnectionStatus] = useState('')
   const [status, setStatus] = useState('문서를 열어 주세요.')
   const [errorBanner, setErrorBanner] = useState('')
   const [targetNodeId, setTargetNodeId] = useState('')
@@ -51,7 +68,15 @@ export default function App() {
   const [templateName, setTemplateName] = useState('')
   const [templateBody, setTemplateBody] = useState('')
   const [editingTemplateId, setEditingTemplateId] = useState('')
+  const [chatError, setChatError] = useState('')
+  const [canRetry, setCanRetry] = useState(false)
   const streamedOpsRef = useRef<PatchOp[]>([])
+  const streamGenRef = useRef(0)
+  const lastRequestRef = useRef<LastChatRequest | null>(null)
+  const chatRef = useRef<ChatItem[]>([])
+  const proposalFromStreamRef = useRef(false)
+  const acceptChunksRef = useRef(false)
+  chatRef.current = chat
 
   function showError(error: unknown, fallback: string) {
     const message = error instanceof Error ? error.message : fallback
@@ -73,6 +98,7 @@ export default function App() {
 
   useEffect(() => {
     const off = window.hanEditor.onAiChunk((chunk) => {
+      if (!acceptChunksRef.current) return
       const c = chunk as { type: string; text?: string; error?: string; toolName?: string; toolArgs?: Record<string, unknown> }
       if (c.type === 'text' && c.text) {
         setChat((prev) => {
@@ -86,14 +112,37 @@ export default function App() {
       if (c.type === 'tool' && c.toolName) {
         const op = { type: c.toolName, ...(c.toolArgs ?? {}) } as PatchOp
         streamedOpsRef.current = [...streamedOpsRef.current, op]
+        proposalFromStreamRef.current = true
         setProposal({ ops: streamedOpsRef.current, raw: c.toolName })
       }
-      if (c.type === 'error') setStatus(c.error ?? 'AI 오류')
+      if (c.type === 'error') {
+        rollbackFailedStream(c.error ?? 'AI 오류')
+      }
     })
     return () => {
       off()
     }
   }, [])
+
+  function rollbackFailedStream(message: string) {
+    acceptChunksRef.current = false
+    streamGenRef.current += 1
+    setChat((prev) => {
+      const next = [...prev]
+      const last = next[next.length - 1]
+      if (last?.role === 'assistant') next.pop()
+      return next
+    })
+    streamedOpsRef.current = []
+    if (proposalFromStreamRef.current) {
+      setProposal(null)
+      proposalFromStreamRef.current = false
+    }
+    setChatError(message)
+    setCanRetry(Boolean(lastRequestRef.current))
+    setStreaming(false)
+    setStatus(message)
+  }
 
   async function refreshViewer(bytesBase64: string) {
     const rendered = await renderDocumentPages(b64ToBytes(bytesBase64))
@@ -175,32 +224,53 @@ export default function App() {
     if (change) setPage(findTextPage(svgs, change.after || change.before))
   }
 
-  async function sendChat(overrideText?: string, migratePrior = false) {
-    const userText = (overrideText ?? draft).trim()
-    if (!userText) return
-    if (!overrideText) setDraft('')
-    setChat((prev) => [...prev, { role: 'user', content: userText }, { role: 'assistant', content: '' }])
+  async function sendChat(overrideText?: string, migratePrior = false, retry = false) {
+    const userText = (retry ? lastRequestRef.current?.userText : overrideText ?? draft)?.trim() ?? ''
+    if (!userText || streaming) return
+    if (!overrideText && !retry) setDraft('')
+    const history = retry
+      ? (lastRequestRef.current?.messages ?? [])
+      : [...chatRef.current, { role: 'user' as const, content: userText }]
+    lastRequestRef.current = { messages: history, migratePrior: retry ? Boolean(lastRequestRef.current?.migratePrior) : migratePrior, userText }
+    const gen = ++streamGenRef.current
+    acceptChunksRef.current = true
+    setChatError('')
+    setCanRetry(false)
+    setChat([...history, { role: 'assistant', content: '' }])
     setStreaming(true)
     streamedOpsRef.current = []
+    proposalFromStreamRef.current = false
     try {
       await window.hanEditor.chat({
         projectId: project?.id,
         presetId: presetId || undefined,
-        migratePrior,
-        messages: [...chat, { role: 'user', content: userText }]
+        migratePrior: lastRequestRef.current.migratePrior,
+        messages: history
       })
+      if (streamGenRef.current !== gen) return
+      acceptChunksRef.current = false
       setChat((prev) => {
         const last = prev[prev.length - 1]
         const textOps = extractPatchOpsFromText(last?.content ?? '') as unknown as PatchOp[]
         const ops = streamedOpsRef.current.length ? streamedOpsRef.current : textOps
-        if (ops.length) setProposal({ ops, raw: last?.content ?? '' })
+        if (ops.length) {
+          proposalFromStreamRef.current = true
+          setProposal({ ops, raw: last?.content ?? '' })
+        }
         return prev
       })
     } catch (error) {
-      showError(error, 'AI 요청에 실패했습니다.')
+      if (streamGenRef.current !== gen) return
+      rollbackFailedStream(error instanceof Error ? error.message : 'AI 요청에 실패했습니다.')
     } finally {
-      setStreaming(false)
+      if (streamGenRef.current === gen) setStreaming(false)
     }
+  }
+
+  async function cancelChat() {
+    streamGenRef.current += 1
+    await window.hanEditor.cancelChat()
+    rollbackFailedStream('요청이 취소되었습니다.')
   }
 
   async function migratePriorDeliverable() {
@@ -498,7 +568,12 @@ export default function App() {
                 </div>
               )}
               <textarea className="composer" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="예: 참고 자료를 바탕으로 과제명과 수행기관 칸을 채워 주세요." />
-              <button onClick={() => void sendChat()} disabled={streaming}>보내기</button>
+              {chatError && <div className="error-banner"><span>{chatError}</span></div>}
+              <div className="row">
+                <button onClick={() => void sendChat()} disabled={streaming}>보내기</button>
+                <button onClick={() => void cancelChat()} disabled={!streaming}>취소</button>
+                <button onClick={() => void sendChat(undefined, false, true)} disabled={streaming || !canRetry}>재시도</button>
+              </div>
             </div>
           )}
         </section>
@@ -514,31 +589,77 @@ export default function App() {
                 <option value="xai">xAI</option>
                 <option value="gemini">Gemini</option>
                 <option value="ollama">Ollama</option>
+                <option value="openai-compat">OpenAI-compatible Custom Base URL</option>
               </select>
             </label>
             {settings.provider !== 'ollama' && (
               <label className="field">API 키
-                <input type="password" value={keys[settings.provider] ?? ''} onChange={(e) => setKeys({ ...keys, [settings.provider]: e.target.value })} />
+                <input
+                  type="password"
+                  value={keys[settings.provider === 'openai-compat' ? 'custom' : settings.provider] ?? ''}
+                  onChange={(e) => setKeys({ ...keys, [settings.provider === 'openai-compat' ? 'custom' : settings.provider]: e.target.value })}
+                />
               </label>
             )}
             {settings.provider === 'ollama' && (
-              <>
-                <label className="field">Ollama 주소
-                  <input value={settings.ollamaBaseUrl} onChange={(e) => setSettings({ ...settings, ollamaBaseUrl: e.target.value })} />
-                  {!isAllowedOllamaBaseUrl(settings.ollamaBaseUrl) && <span className="muted">http:// 또는 https:// 주소만 사용할 수 있습니다.</span>}
-                </label>
-                <div className="row">
-                  <button onClick={async () => setOllamaModels(await window.hanEditor.listOllamaModels(settings.ollamaBaseUrl))}>모델 목록 불러오기</button>
-                  <select value={settings.ollamaModel} onChange={(e) => setSettings({ ...settings, ollamaModel: e.target.value })}>
-                    {[settings.ollamaModel, ...ollamaModels].filter((v, i, a) => a.indexOf(v) === i).map((m) => <option key={m}>{m}</option>)}
-                  </select>
-                </div>
-              </>
+              <label className="field">Ollama 주소
+                <input value={settings.ollamaBaseUrl} onChange={(e) => setSettings({ ...settings, ollamaBaseUrl: e.target.value })} />
+                {!isAllowedOllamaBaseUrl(settings.ollamaBaseUrl) && <span className="muted">http:// 또는 https:// 주소만 사용할 수 있습니다.</span>}
+              </label>
             )}
+            {settings.provider === 'openai-compat' && (
+              <label className="field">Custom Base URL
+                <input value={settings.customBaseUrl} onChange={(e) => setSettings({ ...settings, customBaseUrl: e.target.value })} placeholder="https://api.example.com/v1" />
+                {settings.customBaseUrl && !isAllowedHttpBaseUrl(settings.customBaseUrl, { label: 'Custom Base URL' }) && (
+                  <span className="muted">http:// 또는 https:// 주소만 사용할 수 있습니다.</span>
+                )}
+              </label>
+            )}
+            <div className="row">
+              <button onClick={async () => {
+                setModelListError('')
+                const result = await window.hanEditor.listModels({ settings, keys }) as { ok: boolean; models: string[]; error?: string }
+                if (!result.ok) {
+                  setModels([])
+                  setModelListError(result.error ?? '모델 목록을 가져오지 못했습니다. 모델 이름을 직접 입력해 주세요.')
+                  return
+                }
+                setModels(result.models)
+              }}>모델 목록 불러오기</button>
+              {models.length > 0 && (
+                <select
+                  value={String(settings[modelField(settings.provider)] ?? '')}
+                  onChange={(e) => setSettings({ ...settings, [modelField(settings.provider)]: e.target.value })}
+                >
+                  {[String(settings[modelField(settings.provider)] ?? ''), ...models].filter((v, i, a) => v && a.indexOf(v) === i).map((m) => (
+                    <option key={m}>{m}</option>
+                  ))}
+                </select>
+              )}
+            </div>
+            <label className="field">모델 이름 (직접 입력)
+              <input
+                value={String(settings[modelField(settings.provider)] ?? '')}
+                onChange={(e) => setSettings({ ...settings, [modelField(settings.provider)]: e.target.value })}
+              />
+            </label>
+            {modelListError && <span className="muted">{modelListError}</span>}
+            <div className="row">
+              <button onClick={async () => {
+                setConnectionStatus('연결 테스트 중...')
+                const result = await window.hanEditor.testConnection({ settings, keys }) as { ok: boolean; latencyMs?: number; message: string }
+                setConnectionStatus(result.message)
+              }}>연결 테스트</button>
+              {connectionStatus && <span className={connectionStatus.startsWith('연결 성공') ? 'ok-text' : 'muted'}>{connectionStatus}</span>}
+            </div>
             <div className="row">
               <button onClick={async () => {
                 if (settings.provider === 'ollama' && !isAllowedOllamaBaseUrl(settings.ollamaBaseUrl)) {
                   showError(new Error('Ollama 주소는 http:// 또는 https:// 만 허용됩니다.'), 'Ollama 주소 오류')
+                  return
+                }
+                if (settings.provider === 'openai-compat' && !isAllowedHttpBaseUrl(settings.customBaseUrl, { label: 'Custom Base URL' })) {
+                  showError(new Error('Custom Base URL은 http:// 또는 https:// 만 허용됩니다.'), 'Custom Base URL 오류')
                   return
                 }
                 const result = await window.hanEditor.saveSettings({ settings, keys }) as { ok: boolean; error?: string }

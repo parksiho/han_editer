@@ -151,7 +151,7 @@ export interface OpenDocumentResult {
   hwpNotice?: string
 }
 
-export type AiProviderId = 'openai' | 'anthropic' | 'xai' | 'gemini' | 'ollama'
+export type AiProviderId = 'openai' | 'anthropic' | 'xai' | 'gemini' | 'ollama' | 'openai-compat'
 
 export interface AiSettings {
   provider: AiProviderId
@@ -161,6 +161,8 @@ export interface AiSettings {
   geminiModel: string
   ollamaBaseUrl: string
   ollamaModel: string
+  customBaseUrl: string
+  customModel: string
 }
 
 export interface HwpxStructuredSection {
@@ -234,7 +236,9 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   xaiModel: 'grok-2-latest',
   geminiModel: 'gemini-2.0-flash',
   ollamaBaseUrl: 'http://localhost:11434',
-  ollamaModel: 'llama3.2'
+  ollamaModel: 'llama3.2',
+  customBaseUrl: '',
+  customModel: ''
 }
 
 export const HWP_VIEW_ONLY_NOTICE =

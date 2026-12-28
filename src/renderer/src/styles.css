@@ -65,3 +65,4 @@ textarea.composer { width: 100%; min-height: 84px; resize: vertical; padding: 8p
 .diff-item.added { border-color: #17663a; }
 .diff-item.deleted { border-color: #b42318; }
 label.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.ok-text { color: var(--ok); font-size: 13px; }

@@ -6,6 +6,7 @@ directories:
   buildResources: build
 files:
   - out/**/*
+  - out/preload/index.cjs
   - package.json
 asar: true
 asarUnpack:

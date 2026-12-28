@@ -12,10 +12,16 @@ export default defineConfig({
     }
   },
   preload: {
-    plugins: [externalizeDepsPlugin()],
     build: {
+      // sandbox:true 환경에서는 ESM preload(.mjs)를 로드할 수 없습니다.
+      externalizeDeps: false,
       rollupOptions: {
-        input: resolve('src/preload/index.ts')
+        input: resolve('src/preload/index.ts'),
+        output: {
+          format: 'cjs',
+          entryFileNames: 'index.cjs',
+          inlineDynamicImports: true
+        }
       }
     }
   },
