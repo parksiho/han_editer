@@ -1,6 +1,6 @@
 {
   "name": "han-editer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Cross-platform HWP/HWPX AI Editor (Electron)",
   "license": "MIT",
   "author": "han_editer contributors",
@@ -17,7 +17,8 @@
     "test:watch": "vitest",
     "build:mac": "npm run build && electron-builder --mac dmg",
     "build:win": "npm run build && electron-builder --win nsis",
-    "generate:fixture": "node scripts/generate-fixture.mjs"
+    "generate:fixture": "node scripts/generate-fixture.mjs",
+    "generate:icon": "node scripts/generate-icon.mjs"
   },
   "dependencies": {
     "@rhwp/core": "^0.9.3",

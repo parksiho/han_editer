@@ -1,5 +1,6 @@
 import type { AiSettings } from '../types'
 import { PATCH_TOOLS } from './prompt'
+import { validateOllamaBaseUrl } from './ollama-url'
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant'
@@ -132,6 +133,45 @@ export function createOpenAiToolCallAssembler() {
   }
 }
 
+export interface AnthropicSseEvent {
+  type?: string
+  index?: number
+  content_block?: { type?: string; name?: string; id?: string }
+  delta?: { type?: string; text?: string; partial_json?: string }
+}
+
+export function createAnthropicToolUseAssembler() {
+  const buffers = new Map<number, { name: string; args: string }>()
+  return {
+    push(event: AnthropicSseEvent): AssembledToolCall | null {
+      const index = event.index ?? 0
+      if (event.type === 'content_block_start' && event.content_block?.type === 'tool_use') {
+        buffers.set(index, { name: event.content_block.name ?? '', args: '' })
+        return null
+      }
+      if (event.type === 'content_block_delta' && event.delta?.type === 'input_json_delta') {
+        const current = buffers.get(index) ?? { name: '', args: '' }
+        current.args += event.delta.partial_json ?? ''
+        buffers.set(index, current)
+        return null
+      }
+      if (event.type === 'content_block_stop') {
+        const current = buffers.get(index)
+        if (!current?.name) return null
+        buffers.delete(index)
+        return { name: current.name, args: safeJson(current.args || '{}') }
+      }
+      return null
+    },
+    finish(): AssembledToolCall[] {
+      return [...buffers.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .filter(([, value]) => value.name)
+        .map(([, value]) => ({ name: value.name, args: safeJson(value.args || '{}') }))
+    }
+  }
+}
+
 async function* streamAnthropic(settings: AiSettings, apiKey: string, messages: ChatMessage[]): AsyncGenerator<StreamChunk> {
   if (!apiKey) throw new Error('Anthropic API 키가 설정되지 않았습니다.')
   const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n')
@@ -153,10 +193,16 @@ async function* streamAnthropic(settings: AiSettings, apiKey: string, messages: 
     })
   })
   if (!response.ok) throw new Error(`Anthropic 호출 실패 (${response.status})`)
+  const assembler = createAnthropicToolUseAssembler()
   for await (const data of iterateSse(response)) {
     if (!data) continue
-    const json = JSON.parse(data) as { type?: string; delta?: { text?: string; partial_json?: string }; content_block?: { type?: string; name?: string } }
+    const json = JSON.parse(data) as AnthropicSseEvent
     if (json.delta?.text) yield { type: 'text', text: json.delta.text }
+    const tool = assembler.push(json)
+    if (tool) yield { type: 'tool', toolName: tool.name, toolArgs: tool.args }
+  }
+  for (const tool of assembler.finish()) {
+    yield { type: 'tool', toolName: tool.name, toolArgs: tool.args }
   }
   yield { type: 'done' }
 }
@@ -196,7 +242,7 @@ export function geminiToolsPayload() {
 }
 
 async function* streamOllama(settings: AiSettings, messages: ChatMessage[]): AsyncGenerator<StreamChunk> {
-  const base = settings.ollamaBaseUrl.replace(/\/$/, '') || 'http://localhost:11434'
+  const base = validateOllamaBaseUrl(settings.ollamaBaseUrl)
   const response = await fetch(`${base}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -227,7 +273,7 @@ async function* streamOllama(settings: AiSettings, messages: ChatMessage[]): Asy
 }
 
 export async function listOllamaModels(baseUrl: string): Promise<string[]> {
-  const base = (baseUrl || 'http://localhost:11434').replace(/\/$/, '')
+  const base = validateOllamaBaseUrl(baseUrl)
   const response = await fetch(`${base}/api/tags`)
   if (!response.ok) throw new Error(`Ollama 모델 목록을 가져오지 못했습니다 (${response.status})`)
   const json = (await response.json()) as { models?: Array<{ name: string }> }

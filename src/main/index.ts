@@ -6,12 +6,14 @@ import { DEFAULT_AI_SETTINGS, HWP_VIEW_ONLY_NOTICE, SCREEN_PERMISSION_GUIDE, typ
 import { loadHwpxPackage, saveHwpxPackage } from '../shared/hwpx/package'
 import { indexHwpxPackage } from '../shared/hwpx/indexer'
 import { PatchHistory } from '../shared/hwpx/transaction'
-import { atomicWriteFile, ensureBackup, readFileBuffer } from '../shared/hwpx/file-safety'
+import { atomicWriteFile, ensureBackup, friendlySaveError, readFileBuffer } from '../shared/hwpx/file-safety'
 import { ProjectHub } from '../shared/refs/project-hub'
 import { extractTextFromFile } from '../shared/refs/extract-text'
 import { assertExtractPathAllowed, assertSafeProjectId } from '../shared/refs/path-guard'
 import { listOllamaModels, streamChat, type ChatMessage } from '../shared/ai/providers'
-import { buildSystemPrompt } from '../shared/ai/prompt'
+import { attachReferenceDataToUserMessages, buildSystemPrompt } from '../shared/ai/prompt'
+import { PromptTemplateStore } from '../shared/ai/prompt-templates'
+import { validateOllamaBaseUrl } from '../shared/ai/ollama-url'
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url))
 
@@ -21,6 +23,8 @@ let currentPath: string | null = null
 let currentKind: 'hwpx' | 'hwp' | null = null
 const backedUp = new Set<string>()
 const dialogSelectedPaths = new Set<string>()
+let documentDirty = false
+let allowClose = false
 
 function userDataPath(...parts: string[]): string {
   return join(app.getPath('userData'), ...parts)
@@ -38,6 +42,10 @@ function hub(): ProjectHub {
   return new ProjectHub(userDataPath('projects'))
 }
 
+function promptStore(): PromptTemplateStore {
+  return new PromptTemplateStore(userDataPath('prompt-templates.json'))
+}
+
 function loadSettings(): AiSettings {
   try {
     if (!existsSync(settingsPath())) return { ...DEFAULT_AI_SETTINGS }
@@ -49,7 +57,8 @@ function loadSettings(): AiSettings {
 
 function saveSettings(settings: AiSettings): void {
   mkdirSync(app.getPath('userData'), { recursive: true })
-  writeFileSync(settingsPath(), JSON.stringify(settings, null, 2), 'utf8')
+  const next = { ...settings, ollamaBaseUrl: validateOllamaBaseUrl(settings.ollamaBaseUrl) }
+  writeFileSync(settingsPath(), JSON.stringify(next, null, 2), 'utf8')
 }
 
 function encryptSecret(value: string): string {
@@ -97,8 +106,19 @@ function createWindow(): void {
         : join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: true
     }
+  })
+
+  mainWindow.on('close', (event) => {
+    if (!documentDirty || allowClose) return
+    event.preventDefault()
+    void confirmClose()
+  })
+
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!isAllowedAppNavigation(url)) event.preventDefault()
   })
 
   if (process.env.ELECTRON_RENDERER_URL) {
@@ -106,6 +126,41 @@ function createWindow(): void {
   } else {
     mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
   }
+}
+
+function isAllowedAppNavigation(url: string): boolean {
+  if (url.startsWith('file://')) return true
+  const devUrl = process.env.ELECTRON_RENDERER_URL
+  return Boolean(devUrl && url.startsWith(devUrl))
+}
+
+async function confirmClose(): Promise<void> {
+  if (!mainWindow) return
+  const result = await dialog.showMessageBox(mainWindow, {
+    type: 'question',
+    buttons: ['저장', '저장 안 함', '취소'],
+    defaultId: 0,
+    cancelId: 2,
+    title: '저장하지 않은 변경 사항',
+    message: '저장하지 않은 변경 사항이 있습니다.',
+    detail: '문서를 저장한 뒤 닫을까요?'
+  })
+  if (result.response === 2) return
+  if (result.response === 0) {
+    try {
+      await saveCurrentDocument()
+    } catch (error) {
+      await dialog.showMessageBox(mainWindow, {
+        type: 'error',
+        message: '저장하지 못했습니다.',
+        detail: error instanceof Error ? error.message : String(error)
+      })
+      return
+    }
+  }
+  documentDirty = false
+  allowClose = true
+  mainWindow.close()
 }
 
 function capturePermission(): CapturePermissionStatus {
@@ -148,6 +203,8 @@ async function openDocument(filePath: string) {
   const ext = extname(filePath).toLowerCase()
   currentPath = filePath
   currentKind = ext === '.hwp' ? 'hwp' : 'hwpx'
+  documentDirty = false
+  allowClose = false
   if (currentKind === 'hwpx') {
     const pkg = await loadHwpxPackage(bytes)
     history = new PatchHistory(pkg, bytes)
@@ -170,20 +227,32 @@ async function openDocument(filePath: string) {
   }
 }
 
-ipcMain.handle('document:save', async () => {
+async function saveCurrentDocument() {
   if (!currentPath || currentKind !== 'hwpx' || !history) {
     throw new Error('.hwpx 문서만 저장할 수 있습니다.')
   }
-  ensureBackup(currentPath, backedUp)
-  const bytes = await saveHwpxPackage(history.current)
-  atomicWriteFile(currentPath, bytes)
-  return { path: currentPath, undoCount: history.undoCount, redoCount: history.redoCount }
+  try {
+    ensureBackup(currentPath, backedUp)
+    const bytes = await saveHwpxPackage(history.current)
+    atomicWriteFile(currentPath, bytes)
+    documentDirty = false
+    return { path: currentPath, undoCount: history.undoCount, redoCount: history.redoCount }
+  } catch (error) {
+    throw friendlySaveError(error)
+  }
+}
+
+ipcMain.handle('document:save', async () => saveCurrentDocument())
+ipcMain.handle('document:setDirty', async (_e, dirty: boolean) => {
+  documentDirty = Boolean(dirty)
+  return documentDirty
 })
 
 ipcMain.handle('document:applyOps', async (_e, ops: PatchOp[]) => {
   if (!history) throw new Error('편집 가능한 HWPX 문서가 열려 있지 않습니다.')
   const tx = await history.applyTurn(ops)
   const bytes = await saveHwpxPackage(history.current)
+  documentDirty = true
   return {
     txId: tx.id,
     changes: tx.changes,
@@ -198,6 +267,7 @@ ipcMain.handle('document:undo', async () => {
   if (!history) throw new Error('실행 취소할 문서가 없습니다.')
   await history.undo()
   const bytes = await saveHwpxPackage(history.current)
+  documentDirty = true
   return {
     bytesBase64: bytes.toString('base64'),
     index: history.index(),
@@ -211,6 +281,7 @@ ipcMain.handle('document:redo', async () => {
   if (!history) throw new Error('다시 실행할 문서가 없습니다.')
   await history.redo()
   const bytes = await saveHwpxPackage(history.current)
+  documentDirty = true
   return {
     bytesBase64: bytes.toString('base64'),
     index: history.index(),
@@ -232,7 +303,11 @@ ipcMain.handle('settings:get', async () => ({
 }))
 
 ipcMain.handle('settings:save', async (_e, payload: { settings: AiSettings; keys?: Record<string, string> }) => {
-  saveSettings(payload.settings)
+  try {
+    saveSettings(payload.settings)
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
   if (payload.keys && Object.values(payload.keys).some(Boolean)) {
     if (!safeStorage.isEncryptionAvailable()) {
       return {
@@ -245,7 +320,7 @@ ipcMain.handle('settings:save', async (_e, payload: { settings: AiSettings; keys
   return { ok: true }
 })
 
-ipcMain.handle('ollama:tags', async (_e, baseUrl: string) => listOllamaModels(baseUrl || 'http://localhost:11434'))
+ipcMain.handle('ollama:tags', async (_e, baseUrl: string) => listOllamaModels(validateOllamaBaseUrl(baseUrl || 'http://localhost:11434')))
 
 ipcMain.handle('projects:list', async () => hub().listProjects())
 ipcMain.handle('projects:create', async (_e, name: string) => hub().createProject(name))
@@ -317,16 +392,29 @@ ipcMain.handle('image:clipboard', async () => {
   return { name: 'clipboard.png', mimeType: 'image/png', base64: image.toPNG().toString('base64') }
 })
 
-ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; projectId?: string }) => {
+ipcMain.handle('promptTemplates:list', async () => promptStore().list())
+ipcMain.handle('promptTemplates:save', async (_e, payload: { id?: string; name: string; body: string }) => promptStore().save(payload))
+ipcMain.handle('promptTemplates:delete', async (_e, id: string) => promptStore().delete(id))
+ipcMain.handle('projects:structured', async (_e, projectId: string) => hub().enabledStructuredHwpx(assertSafeProjectId(projectId)))
+
+ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; projectId?: string; presetId?: string; migratePrior?: boolean }) => {
   const settings = loadSettings()
   const keys = loadKeys()
-  const messages = [...payload.messages]
+  let messages = [...payload.messages]
+  const preset = payload.presetId ? promptStore().get(payload.presetId) : undefined
   if (history) {
-    messages.unshift({ role: 'system', content: buildSystemPrompt(history.index()) })
+    messages.unshift({
+      role: 'system',
+      content: buildSystemPrompt(history.index(), history.index().formSlots, {
+        extraPreset: preset?.body,
+        migratePrior: Boolean(payload.migratePrior)
+      })
+    })
   }
   if (payload.projectId) {
-    const ctx = hub().enabledContext(assertSafeProjectId(payload.projectId))
-    if (ctx.trim()) messages.splice(1, 0, { role: 'system', content: `활성 참고 자료:\n${ctx}` })
+    const parts = [hub().enabledContext(assertSafeProjectId(payload.projectId))]
+    if (payload.migratePrior) parts.push(hub().enabledStructuredContext(assertSafeProjectId(payload.projectId)))
+    messages = attachReferenceDataToUserMessages(messages, parts.filter((part) => part.trim()).join('\n\n'))
   }
   const sender = event.sender
   for await (const chunk of streamChat(settings, keys, messages)) {

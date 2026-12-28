@@ -2,6 +2,9 @@ import { readFileSync } from 'node:fs'
 import { extname } from 'node:path'
 import { loadHwpxPackage } from '../hwpx/package'
 import { indexHwpxPackage } from '../hwpx/indexer'
+import { extractStructuredFromIndex, extractStructuredHwpx } from './hwpx-structure'
+import { formatStructuredExtract } from './format-structure'
+import type { HwpxStructuredExtract } from '../types'
 
 export async function extractTextFromFile(filePath: string, bytes?: Buffer): Promise<string> {
   const ext = extname(filePath).toLowerCase()
@@ -36,6 +39,16 @@ export async function extractTextFromFile(filePath: string, bytes?: Buffer): Pro
 
   throw new Error(`지원하지 않는 참고 파일 형식입니다: ${ext}`)
 }
+
+export async function extractHwpxReference(filePath: string, bytes?: Buffer): Promise<{ text: string; structured: HwpxStructuredExtract }> {
+  const data = bytes ?? readFileSync(filePath)
+  const structured = await extractStructuredHwpx(data, filePath.split(/[\\/]/).pop())
+  const text = `${structured.plainText}\n\n${formatStructuredExtract(structured)}`
+  return { text, structured }
+}
+
+export { extractStructuredFromIndex, extractStructuredHwpx }
+export { formatStructuredExtract }
 
 async function extractHwpText(data: Buffer): Promise<string> {
   try {

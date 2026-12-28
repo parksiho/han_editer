@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, rmSync, readdirSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
-import type { ProjectMeta, ReferenceFileMeta, ReferenceImageMeta } from '../types'
-import { extractTextFromFile } from './extract-text'
+import type { HwpxStructuredExtract, ProjectMeta, ReferenceFileMeta, ReferenceImageMeta } from '../types'
+import { extractHwpxReference, extractTextFromFile } from './extract-text'
+import { formatStructuredExtract } from './format-structure'
 import { assertSafeProjectId } from './path-guard'
 
 function nowIso(): string {
@@ -76,8 +77,15 @@ export class ProjectHub {
     const ext = extname(sourcePath).toLowerCase()
     const stored = join(this.projectDir(projectId), 'files', `${id}${ext}`)
     copyFileSync(sourcePath, stored)
-    const text = await extractTextFromFile(sourcePath, readFileSync(stored))
+    let text = await extractTextFromFile(sourcePath, readFileSync(stored))
     const textPath = join(this.projectDir(projectId), 'texts', `${id}.txt`)
+    let structuredPath: string | undefined
+    if (ext === '.hwpx') {
+      const extracted = await extractHwpxReference(sourcePath, readFileSync(stored))
+      text = extracted.text
+      structuredPath = join(this.projectDir(projectId), 'texts', `${id}.structure.json`)
+      writeFileSync(structuredPath, JSON.stringify(extracted.structured, null, 2), 'utf8')
+    }
     writeFileSync(textPath, text, 'utf8')
     const meta: ReferenceFileMeta = {
       id,
@@ -86,7 +94,8 @@ export class ProjectHub {
       enabled: true,
       addedAt: nowIso(),
       textPath,
-      sourcePath: stored
+      sourcePath: stored,
+      structuredPath
     }
     project.files.push(meta)
     this.save(project)
@@ -108,6 +117,7 @@ export class ProjectHub {
     if (file) {
       if (existsSync(file.sourcePath)) rmSync(file.sourcePath)
       if (existsSync(file.textPath)) rmSync(file.textPath)
+      if (file.structuredPath && existsSync(file.structuredPath)) rmSync(file.structuredPath)
     }
     project.files = project.files.filter((f) => f.id !== fileId)
     this.save(project)
@@ -120,6 +130,17 @@ export class ProjectHub {
       .filter((f) => f.enabled)
       .map((f) => `# ${f.name}\n${existsSync(f.textPath) ? readFileSync(f.textPath, 'utf8') : ''}`)
       .join('\n\n')
+  }
+
+  enabledStructuredHwpx(projectId: string): HwpxStructuredExtract[] {
+    const project = this.require(projectId)
+    return project.files
+      .filter((f) => f.enabled && f.ext === '.hwpx' && f.structuredPath && existsSync(f.structuredPath))
+      .map((f) => JSON.parse(readFileSync(f.structuredPath!, 'utf8')) as HwpxStructuredExtract)
+  }
+
+  enabledStructuredContext(projectId: string): string {
+    return this.enabledStructuredHwpx(projectId).map((extract) => formatStructuredExtract(extract)).join('\n\n')
   }
 
   addImage(projectId: string, bytes: Buffer, mimeType: string, name: string, source: ReferenceImageMeta['source']): ReferenceImageMeta {
@@ -143,7 +164,10 @@ export class ProjectHub {
 
   registeredPaths(projectId?: string): string[] {
     const projects = projectId ? [this.load(projectId)].filter((p): p is ProjectMeta => !!p) : this.listProjects()
-    return projects.flatMap((p) => [...p.files.flatMap((f) => [f.sourcePath, f.textPath]), ...p.images.map((i) => i.filePath)])
+    return projects.flatMap((p) => [
+      ...p.files.flatMap((f) => [f.sourcePath, f.textPath, f.structuredPath].filter((v): v is string => Boolean(v))),
+      ...p.images.map((i) => i.filePath)
+    ])
   }
 
   readImage(projectId: string, imageId: string): { base64: string; mimeType: string; name: string } {

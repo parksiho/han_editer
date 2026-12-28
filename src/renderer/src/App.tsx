@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { AiSettings, DocumentChange, DocumentIndex, OpenDocumentResult, PatchOp, ProjectMeta } from '../../shared/types'
-import { DEFAULT_AI_SETTINGS } from '../../shared/types'
+import type { AiSettings, DocumentChange, DocumentIndex, OpenDocumentResult, PatchOp, ProjectMeta, PromptTemplate } from '../../shared/types'
+import { BUILTIN_PROMPT_PRESET_IDS, DEFAULT_AI_SETTINGS } from '../../shared/types'
 import { DiffNavigator, findTextPage, highlightColor } from '../../shared/diff/navigator'
 import { extractPatchOpsFromText } from '../../shared/ai/providers'
+import { isAllowedOllamaBaseUrl } from '../../shared/ai/ollama-url'
 import { renderDocumentPages } from './rhwp-viewer'
 
 type ChatItem = { role: 'user' | 'assistant'; content: string }
@@ -43,15 +44,32 @@ export default function App() {
   const [keys, setKeys] = useState<Record<string, string>>({})
   const [ollamaModels, setOllamaModels] = useState<string[]>([])
   const [status, setStatus] = useState('문서를 열어 주세요.')
+  const [errorBanner, setErrorBanner] = useState('')
   const [targetNodeId, setTargetNodeId] = useState('')
+  const [templates, setTemplates] = useState<PromptTemplate[]>([])
+  const [presetId, setPresetId] = useState('')
+  const [templateName, setTemplateName] = useState('')
+  const [templateBody, setTemplateBody] = useState('')
+  const [editingTemplateId, setEditingTemplateId] = useState('')
   const streamedOpsRef = useRef<PatchOp[]>([])
+
+  function showError(error: unknown, fallback: string) {
+    const message = error instanceof Error ? error.message : fallback
+    setErrorBanner(message || fallback)
+    setStatus(message || fallback)
+  }
 
   const currentSvg = svgs[page] ?? ''
 
   useEffect(() => {
     window.hanEditor.getSettings().then((res: { settings: AiSettings }) => setSettings(res.settings))
     window.hanEditor.listProjects().then(setProjects)
+    window.hanEditor.listPromptTemplates().then(setTemplates)
   }, [])
+
+  useEffect(() => {
+    void window.hanEditor.setDirty(dirty)
+  }, [dirty])
 
   useEffect(() => {
     const off = window.hanEditor.onAiChunk((chunk) => {
@@ -84,22 +102,32 @@ export default function App() {
   }
 
   async function openDoc() {
-    const opened = (await window.hanEditor.openDocument()) as OpenDocumentResult | null
-    if (!opened) return
-    setDoc(opened)
-    setIndex(opened.index)
-    setDirty(false)
-    setChanges([])
-    navRef.current.setChanges([])
-    setDiffLabel('0 / 0')
-    setStatus(opened.hwpNotice ?? `${opened.fileName} 을 열었습니다.`)
-    await refreshViewer(opened.bytesBase64)
+    try {
+      const opened = (await window.hanEditor.openDocument()) as OpenDocumentResult | null
+      if (!opened) return
+      setDoc(opened)
+      setIndex(opened.index)
+      setDirty(false)
+      setChanges([])
+      navRef.current.setChanges([])
+      setDiffLabel('0 / 0')
+      setErrorBanner('')
+      setStatus(opened.hwpNotice ?? `${opened.fileName} 을 열었습니다.`)
+      await refreshViewer(opened.bytesBase64)
+    } catch (error) {
+      showError(error, '문서를 열지 못했습니다.')
+    }
   }
 
   async function saveDoc() {
-    await window.hanEditor.saveDocument()
-    setDirty(false)
-    setStatus('저장했습니다.')
+    try {
+      await window.hanEditor.saveDocument()
+      setDirty(false)
+      setErrorBanner('')
+      setStatus('저장했습니다.')
+    } catch (error) {
+      showError(error, '저장하지 못했습니다.')
+    }
   }
 
   function syncDiff(nextChanges: DocumentChange[]) {
@@ -112,23 +140,31 @@ export default function App() {
   }
 
   async function undo() {
-    const res = await window.hanEditor.undo()
-    setIndex(res.index)
-    setUndoCount(res.undoCount)
-    setRedoCount(res.redoCount)
-    setDirty(true)
-    await refreshViewer(res.bytesBase64)
-    syncDiff(res.changes)
+    try {
+      const res = await window.hanEditor.undo()
+      setIndex(res.index)
+      setUndoCount(res.undoCount)
+      setRedoCount(res.redoCount)
+      setDirty(true)
+      await refreshViewer(res.bytesBase64)
+      syncDiff(res.changes)
+    } catch (error) {
+      showError(error, '실행 취소에 실패했습니다.')
+    }
   }
 
   async function redo() {
-    const res = await window.hanEditor.redo()
-    setIndex(res.index)
-    setUndoCount(res.undoCount)
-    setRedoCount(res.redoCount)
-    setDirty(true)
-    await refreshViewer(res.bytesBase64)
-    syncDiff(res.changes)
+    try {
+      const res = await window.hanEditor.redo()
+      setIndex(res.index)
+      setUndoCount(res.undoCount)
+      setRedoCount(res.redoCount)
+      setDirty(true)
+      await refreshViewer(res.bytesBase64)
+      syncDiff(res.changes)
+    } catch (error) {
+      showError(error, '다시 실행에 실패했습니다.')
+    }
   }
 
   function jumpDiff(dir: 'prev' | 'next') {
@@ -139,16 +175,18 @@ export default function App() {
     if (change) setPage(findTextPage(svgs, change.after || change.before))
   }
 
-  async function sendChat() {
-    if (!draft.trim()) return
-    const userText = draft.trim()
-    setDraft('')
+  async function sendChat(overrideText?: string, migratePrior = false) {
+    const userText = (overrideText ?? draft).trim()
+    if (!userText) return
+    if (!overrideText) setDraft('')
     setChat((prev) => [...prev, { role: 'user', content: userText }, { role: 'assistant', content: '' }])
     setStreaming(true)
     streamedOpsRef.current = []
     try {
       await window.hanEditor.chat({
         projectId: project?.id,
+        presetId: presetId || undefined,
+        migratePrior,
         messages: [...chat, { role: 'user', content: userText }]
       })
       setChat((prev) => {
@@ -158,21 +196,42 @@ export default function App() {
         if (ops.length) setProposal({ ops, raw: last?.content ?? '' })
         return prev
       })
+    } catch (error) {
+      showError(error, 'AI 요청에 실패했습니다.')
     } finally {
       setStreaming(false)
     }
   }
 
+  async function migratePriorDeliverable() {
+    if (!project) {
+      showError(new Error('이전 제출본을 이관하려면 참고 자료 허브에서 프로젝트를 먼저 선택하십시오.'), '프로젝트 필요')
+      return
+    }
+    const structured = await window.hanEditor.projectStructured(project.id)
+    if (!structured.length) {
+      showError(new Error('활성화된 이전 제출본 .hwpx 참고 파일이 없습니다.'), '이전 제출본 없음')
+      return
+    }
+    setRightTab('chat')
+    setPresetId(BUILTIN_PROMPT_PRESET_IDS.migratePrior)
+    await sendChat('이전 제출본의 구조화된 구역과 표를 현재 서식 슬롯에 매핑해 채워 주세요. 이전 제출본에 없는 값은 [확인 필요: ○○○] 로 남겨 주세요.', true)
+  }
+
   async function applyProposal() {
     if (!proposal) return
-    const res = await window.hanEditor.applyOps(proposal.ops)
-    setIndex(res.index)
-    setUndoCount(res.undoCount)
-    setRedoCount(res.redoCount)
-    setDirty(true)
-    setProposal(null)
-    await refreshViewer(res.bytesBase64)
-    syncDiff([...(changes ?? []), ...res.changes])
+    try {
+      const res = await window.hanEditor.applyOps(proposal.ops)
+      setIndex(res.index)
+      setUndoCount(res.undoCount)
+      setRedoCount(res.redoCount)
+      setDirty(true)
+      setProposal(null)
+      await refreshViewer(res.bytesBase64)
+      syncDiff([...(changes ?? []), ...res.changes])
+    } catch (error) {
+      showError(error, '패치를 적용하지 못했습니다.')
+    }
   }
 
   async function ensureProject(): Promise<ProjectMeta> {
@@ -281,6 +340,12 @@ export default function App() {
         <span className="chip">{status}</span>
         <button onClick={() => setSettingsOpen(true)}>AI 설정</button>
       </div>
+      {errorBanner && (
+        <div className="error-banner">
+          <span>{errorBanner}</span>
+          <button onClick={() => setErrorBanner('')}>닫기</button>
+        </div>
+      )}
       {doc?.hwpNotice && <div className="notice">{doc.hwpNotice}</div>}
       <div className="workspace">
         <section className="pane">
@@ -380,6 +445,45 @@ export default function App() {
             </div>
           ) : (
             <div className="right-body">
+              <div className="row">
+                <label className="field">프롬프트 프리셋
+                  <select value={presetId} onChange={(e) => setPresetId(e.target.value)}>
+                    <option value="">기본</option>
+                    {templates.map((tpl) => <option key={tpl.id} value={tpl.id}>{tpl.name}</option>)}
+                  </select>
+                </label>
+                <button onClick={() => setPresetId(BUILTIN_PROMPT_PRESET_IDS.koreanBullet)}>공문 개조식</button>
+                <button onClick={() => void migratePriorDeliverable()}>이전 제출본 이관</button>
+              </div>
+              <div className="card">
+                <strong>사용자 프롬프트 템플릿</strong>
+                <label className="field">이름
+                  <input value={templateName} onChange={(e) => setTemplateName(e.target.value)} />
+                </label>
+                <label className="field">본문
+                  <textarea value={templateBody} onChange={(e) => setTemplateBody(e.target.value)} />
+                </label>
+                <div className="row">
+                  <button onClick={async () => {
+                    try {
+                      await window.hanEditor.savePromptTemplate({ id: editingTemplateId || undefined, name: templateName, body: templateBody })
+                      setTemplates(await window.hanEditor.listPromptTemplates())
+                      setTemplateName('')
+                      setTemplateBody('')
+                      setEditingTemplateId('')
+                    } catch (error) {
+                      showError(error, '템플릿을 저장하지 못했습니다.')
+                    }
+                  }}>{editingTemplateId ? '템플릿 수정' : '템플릿 저장'}</button>
+                </div>
+                {templates.filter((tpl) => !tpl.builtin).map((tpl) => (
+                  <div key={tpl.id} className="row">
+                    <span>{tpl.name}</span>
+                    <button onClick={() => { setPresetId(tpl.id); setEditingTemplateId(tpl.id); setTemplateName(tpl.name); setTemplateBody(tpl.body) }}>편집</button>
+                    <button onClick={async () => setTemplates(await window.hanEditor.deletePromptTemplate(tpl.id))}>삭제</button>
+                  </div>
+                ))}
+              </div>
               <div className="chat-log">
                 {chat.map((m, i) => <div key={i} className={`bubble ${m.role}`}>{m.content}</div>)}
               </div>
@@ -421,6 +525,7 @@ export default function App() {
               <>
                 <label className="field">Ollama 주소
                   <input value={settings.ollamaBaseUrl} onChange={(e) => setSettings({ ...settings, ollamaBaseUrl: e.target.value })} />
+                  {!isAllowedOllamaBaseUrl(settings.ollamaBaseUrl) && <span className="muted">http:// 또는 https:// 주소만 사용할 수 있습니다.</span>}
                 </label>
                 <div className="row">
                   <button onClick={async () => setOllamaModels(await window.hanEditor.listOllamaModels(settings.ollamaBaseUrl))}>모델 목록 불러오기</button>
@@ -432,9 +537,13 @@ export default function App() {
             )}
             <div className="row">
               <button onClick={async () => {
+                if (settings.provider === 'ollama' && !isAllowedOllamaBaseUrl(settings.ollamaBaseUrl)) {
+                  showError(new Error('Ollama 주소는 http:// 또는 https:// 만 허용됩니다.'), 'Ollama 주소 오류')
+                  return
+                }
                 const result = await window.hanEditor.saveSettings({ settings, keys }) as { ok: boolean; error?: string }
                 if (!result.ok) {
-                  setStatus(result.error ?? 'API 키를 저장하지 못했습니다.')
+                  showError(new Error(result.error ?? 'API 키를 저장하지 못했습니다.'), '설정 저장 실패')
                   return
                 }
                 setSettingsOpen(false)
