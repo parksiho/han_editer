@@ -11,7 +11,9 @@ export interface CharPrStyle {
 }
 
 const GUIDE_TEXT_RE =
-  /(?:※|<\s*작성\s*예시\s*>|\[\s*작성\s*예시[^\]]*\]|작성\s*요령|작성\s*방법|작성방법|\[\s*예시\s*\]|\[\s*작성\s*요령[^\]]*\]|\[\s*기재\s*요령[^\]]*\]|플레이스홀더|placeholder)/i
+  /(?:<\s*작성\s*예시\s*>|\[\s*작성\s*예시[^\]]*\]|작성\s*요령|작성\s*방법|작성방법|\[\s*예시\s*\]|\[\s*작성\s*요령[^\]]*\]|\[\s*기재\s*요령[^\]]*\]|플레이스홀더|placeholder)/i
+
+const GUIDE_KEYWORD_RE = /(?:작성|기재|예시|안내|삭제|입력|참고|유의|기입|서술)/
 
 export function parseCharProperties(headerXml: string): Map<string, CharPrStyle> {
   const map = new Map<string, CharPrStyle>()
@@ -63,7 +65,8 @@ export function isEmphasisCharPr(style: CharPrStyle | undefined): boolean {
 export function isGuideText(text: string): boolean {
   const t = text.trim()
   if (!t) return false
-  return GUIDE_TEXT_RE.test(t)
+  if (GUIDE_TEXT_RE.test(t)) return true
+  return t.includes('※') && GUIDE_KEYWORD_RE.test(t)
 }
 
 function isBodyColor(style: CharPrStyle): boolean {

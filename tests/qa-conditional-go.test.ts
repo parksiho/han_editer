@@ -190,4 +190,76 @@ describe('QA Conditional Go regressions', () => {
     expect(() => validateOllamaBaseUrl('http://169.254.1.1:11434')).toThrow(/169\.254/)
     expect(validateOllamaBaseUrl('http://localhost:11434')).toBe('http://localhost:11434')
   })
+
+  it('drop_guides preserves ordinary ※ notes that are not instruction text', async () => {
+    const { pkg, bytes } = await loadFixture()
+    mutateSection(pkg, (xml) => {
+      const doc = parseXml(xml)
+      const body = descendants(doc, 'p').find((p) => (p.textContent ?? '').includes('본 문서는 가상 기관'))
+      descendants(body!, 't')[0].textContent = '※ 부가세 별도'
+      const cell = descendants(doc, 'tc').find((tc) => {
+        const addr = descendants(tc, 'cellAddr')[0]
+        return addr && attr(addr, 'rowAddr') === '2' && attr(addr, 'colAddr') === '1'
+      })
+      descendants(cell!, 't')[0].textContent = '※ 단위: 천원'
+      return serializeXml(doc)
+    })
+    const history = new PatchHistory(pkg, bytes)
+    await history.applyTurn([{ type: 'drop_guides', mode: 'auto' }])
+    const after = history.index()
+    expect(after.paragraphs.some((p) => p.text.includes('※ 부가세 별도'))).toBe(true)
+    expect(after.cells.find((c) => c.rowAddr === 2 && c.colAddr === 1)?.text).toBe('※ 단위: 천원')
+  })
+
+  it('drop_guides removes only guide paragraphs in mixed cells and keeps one empty paragraph when all are guides', async () => {
+    const { pkg, bytes } = await loadFixture()
+    mutateSection(pkg, (xml) => {
+      const doc = parseXml(xml)
+      const mixed = descendants(doc, 'tc').find((tc) => {
+        const addr = descendants(tc, 'cellAddr')[0]
+        return addr && attr(addr, 'rowAddr') === '2' && attr(addr, 'colAddr') === '1'
+      })
+      descendants(mixed!, 't')[0].textContent = '실제 수행기관 본문'
+      const mixedSub = descendants(mixed!, 'subList')[0]
+      mixedSub.appendChild(
+        parseXml(
+          '<hp:p xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" id="9101" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="0"><hp:t>[작성 예시: 기관명을 적으십시오]</hp:t></hp:run></hp:p>'
+        ).documentElement!
+      )
+
+      const guidesOnly = descendants(doc, 'tc').find((tc) => {
+        const addr = descendants(tc, 'cellAddr')[0]
+        return addr && attr(addr, 'rowAddr') === '3' && attr(addr, 'colAddr') === '1'
+      })
+      descendants(guidesOnly!, 't')[0].textContent = '[작성 예시: 12.5%]'
+      descendants(guidesOnly!, 'subList')[0].appendChild(
+        parseXml(
+          '<hp:p xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" id="9102" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="0"><hp:t>※ 작성방법: 수치를 기재하십시오</hp:t></hp:run></hp:p>'
+        ).documentElement!
+      )
+      return serializeXml(doc)
+    })
+
+    const history = new PatchHistory(pkg, bytes)
+    await history.applyTurn([{ type: 'drop_guides', mode: 'auto' }])
+
+    const doc = parseXml(history.current.getText('Contents/section0.xml'))
+    const mixed = descendants(doc, 'tc').find((tc) => {
+      const addr = descendants(tc, 'cellAddr')[0]
+      return addr && attr(addr, 'rowAddr') === '2' && attr(addr, 'colAddr') === '1'
+    })
+    const mixedParas = cellDirectParagraphs(mixed!)
+    expect(mixedParas.map((p) => p.textContent ?? '').join('\n')).toContain('실제 수행기관 본문')
+    expect(mixedParas.some((p) => (p.textContent ?? '').includes('작성 예시'))).toBe(false)
+    expect(mixedParas.length).toBe(1)
+
+    const guidesOnly = descendants(doc, 'tc').find((tc) => {
+      const addr = descendants(tc, 'cellAddr')[0]
+      return addr && attr(addr, 'rowAddr') === '3' && attr(addr, 'colAddr') === '1'
+    })
+    const guideParas = cellDirectParagraphs(guidesOnly!)
+    expect(guideParas.length).toBe(1)
+    expect((guideParas[0].textContent ?? '').trim()).toBe('')
+    expect(descendants(guidesOnly!, 'subList')[0]).toBeTruthy()
+  })
 })

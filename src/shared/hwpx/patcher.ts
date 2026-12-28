@@ -576,9 +576,9 @@ function ensureCellHasParagraph(cell: XmlElement, doc: XmlDocument): XmlElement 
 function clearGuideParagraphsInCell(cell: XmlElement, styles: ReturnType<typeof headerStyles>, doc: XmlDocument): boolean {
   const paras = cellDirectParagraphs(cell)
   const guideParas = paras.filter((para) => isGuideParagraph(para, styles) || isGuideText(paragraphDirectText(para)))
-  if (guideParas.length === 0 && !isGuideCell(cell, styles)) return false
+  if (guideParas.length === 0) return false
   const bodyId = findBodyCharPrId(styles)
-  if (guideParas.length === paras.length || isGuideText(cellDirectText(cell))) {
+  if (guideParas.length === paras.length) {
     const first = paras[0] ?? ensureCellHasParagraph(cell, doc)
     writeDirectText(first, '')
     if (bodyId) applyCharPrToParagraph(first, bodyId)
