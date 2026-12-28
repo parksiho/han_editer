@@ -1,6 +1,9 @@
-import type { AiSettings } from '../types'
+import type { AiProviderId, AiSettings } from '../types'
 import { PATCH_TOOLS } from './prompt'
+import { STREAM_TIMEOUT_MS, createTimeoutController } from './abort'
+import { normalizeOpenAiCompatBaseUrl } from './http-url'
 import { validateOllamaBaseUrl } from './ollama-url'
+import { ProviderHttpError, toKoreanProviderError } from './provider-errors'
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant'
@@ -20,50 +23,138 @@ export interface ProviderKeys {
   anthropic?: string
   xai?: string
   gemini?: string
+  custom?: string
 }
 
-async function* iterateSse(response: Response): AsyncGenerator<string> {
+export interface StreamChatOptions {
+  signal?: AbortSignal
+  timeoutMs?: number
+}
+
+function abortError(): Error {
+  const error = new Error('Aborted')
+  error.name = 'AbortError'
+  return error
+}
+
+async function* iterateSse(response: Response, signal?: AbortSignal): AsyncGenerator<string> {
   if (!response.body) return
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buf = ''
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buf += decoder.decode(value, { stream: true })
-    const parts = buf.split('\n')
-    buf = parts.pop() ?? ''
-    for (const line of parts) {
-      const trimmed = line.trim()
-      if (trimmed.startsWith('data:')) yield trimmed.slice(5).trim()
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined)
+  }
+  if (signal) {
+    if (signal.aborted) {
+      await reader.cancel().catch(() => undefined)
+      throw abortError()
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  }
+  try {
+    while (true) {
+      if (signal?.aborted) throw abortError()
+      const { done, value } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      const parts = buf.split('\n')
+      buf = parts.pop() ?? ''
+      for (const line of parts) {
+        const trimmed = line.trim()
+        if (trimmed.startsWith('data:')) yield trimmed.slice(5).trim()
+      }
+    }
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
+    try {
+      reader.releaseLock()
+    } catch {
+      // reader may already be cancelled
     }
   }
+}
+
+async function* iterateNdjson(response: Response, signal?: AbortSignal): AsyncGenerator<string> {
+  if (!response.body) throw new Error('Ollama 응답 본문이 없습니다.')
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buf = ''
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined)
+  }
+  if (signal) {
+    if (signal.aborted) {
+      await reader.cancel().catch(() => undefined)
+      throw abortError()
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  }
+  try {
+    while (true) {
+      if (signal?.aborted) throw abortError()
+      const { done, value } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      const lines = buf.split('\n')
+      buf = lines.pop() ?? ''
+      for (const line of lines) {
+        if (line.trim()) yield line
+      }
+    }
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
+    try {
+      reader.releaseLock()
+    } catch {
+      // reader may already be cancelled
+    }
+  }
+}
+
+function throwIfHttpError(response: Response, provider: AiProviderId): void {
+  if (!response.ok) throw new ProviderHttpError(response.status, provider)
 }
 
 export async function* streamChat(
   settings: AiSettings,
   keys: ProviderKeys,
-  messages: ChatMessage[]
+  messages: ChatMessage[],
+  options?: StreamChatOptions
 ): AsyncGenerator<StreamChunk> {
+  const timeout = createTimeoutController(options?.timeoutMs ?? STREAM_TIMEOUT_MS, options?.signal)
   try {
     if (settings.provider === 'ollama') {
-      yield* streamOllama(settings, messages)
+      yield* streamOllama(settings, messages, timeout.signal)
       return
     }
     if (settings.provider === 'anthropic') {
-      yield* streamAnthropic(settings, keys.anthropic ?? '', messages)
+      yield* streamAnthropic(settings, keys.anthropic ?? '', messages, timeout.signal)
       return
     }
     if (settings.provider === 'gemini') {
-      yield* streamGemini(settings, keys.gemini ?? '', messages)
+      yield* streamGemini(settings, keys.gemini ?? '', messages, timeout.signal)
+      return
+    }
+    if (settings.provider === 'openai-compat') {
+      const base = normalizeOpenAiCompatBaseUrl(settings.customBaseUrl)
+      yield* streamOpenAiCompat(base, keys.custom ?? '', settings.customModel, messages, timeout.signal, 'openai-compat', false)
       return
     }
     const key = settings.provider === 'xai' ? keys.xai : keys.openai
     const base = settings.provider === 'xai' ? 'https://api.x.ai/v1' : 'https://api.openai.com/v1'
     const model = settings.provider === 'xai' ? settings.xaiModel : settings.openaiModel
-    yield* streamOpenAiCompat(base, key ?? '', model, messages)
+    yield* streamOpenAiCompat(base, key ?? '', model, messages, timeout.signal, settings.provider, true)
   } catch (error) {
-    yield { type: 'error', error: error instanceof Error ? error.message : String(error) }
+    yield {
+      type: 'error',
+      error: toKoreanProviderError(error, settings.provider, {
+        timedOut: timeout.timedOut(),
+        cancelled: Boolean(options?.signal?.aborted) && !timeout.timedOut()
+      })
+    }
+  } finally {
+    timeout.cleanup()
   }
 }
 
@@ -71,15 +162,19 @@ async function* streamOpenAiCompat(
   base: string,
   apiKey: string,
   model: string,
-  messages: ChatMessage[]
+  messages: ChatMessage[],
+  signal: AbortSignal,
+  provider: AiProviderId,
+  requireApiKey: boolean
 ): AsyncGenerator<StreamChunk> {
-  if (!apiKey) throw new Error('API 키가 설정되지 않았습니다.')
+  if (requireApiKey && !apiKey) throw new Error('API 키가 설정되지 않았습니다.')
+  if (!model.trim()) throw new Error('모델 이름이 설정되지 않았습니다.')
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`
   const response = await fetch(`${base}/chat/completions`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`
-    },
+    headers,
+    signal,
     body: JSON.stringify({
       model,
       stream: true,
@@ -87,9 +182,9 @@ async function* streamOpenAiCompat(
       tools: PATCH_TOOLS.map((t) => ({ type: 'function', function: t }))
     })
   })
-  if (!response.ok) throw new Error(`모델 호출 실패 (${response.status})`)
+  throwIfHttpError(response, provider)
   const assembler = createOpenAiToolCallAssembler()
-  for await (const data of iterateSse(response)) {
+  for await (const data of iterateSse(response, signal)) {
     if (data === '[DONE]') break
     const json = JSON.parse(data) as {
       choices?: Array<{
@@ -172,7 +267,12 @@ export function createAnthropicToolUseAssembler() {
   }
 }
 
-async function* streamAnthropic(settings: AiSettings, apiKey: string, messages: ChatMessage[]): AsyncGenerator<StreamChunk> {
+async function* streamAnthropic(
+  settings: AiSettings,
+  apiKey: string,
+  messages: ChatMessage[],
+  signal: AbortSignal
+): AsyncGenerator<StreamChunk> {
   if (!apiKey) throw new Error('Anthropic API 키가 설정되지 않았습니다.')
   const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n')
   const rest = messages.filter((m) => m.role !== 'system')
@@ -183,6 +283,7 @@ async function* streamAnthropic(settings: AiSettings, apiKey: string, messages: 
       'x-api-key': apiKey,
       'anthropic-version': '2023-06-01'
     },
+    signal,
     body: JSON.stringify({
       model: settings.anthropicModel,
       max_tokens: 4096,
@@ -192,9 +293,9 @@ async function* streamAnthropic(settings: AiSettings, apiKey: string, messages: 
       tools: PATCH_TOOLS.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }))
     })
   })
-  if (!response.ok) throw new Error(`Anthropic 호출 실패 (${response.status})`)
+  throwIfHttpError(response, 'anthropic')
   const assembler = createAnthropicToolUseAssembler()
-  for await (const data of iterateSse(response)) {
+  for await (const data of iterateSse(response, signal)) {
     if (!data) continue
     const json = JSON.parse(data) as AnthropicSseEvent
     if (json.delta?.text) yield { type: 'text', text: json.delta.text }
@@ -207,12 +308,18 @@ async function* streamAnthropic(settings: AiSettings, apiKey: string, messages: 
   yield { type: 'done' }
 }
 
-async function* streamGemini(settings: AiSettings, apiKey: string, messages: ChatMessage[]): AsyncGenerator<StreamChunk> {
+async function* streamGemini(
+  settings: AiSettings,
+  apiKey: string,
+  messages: ChatMessage[],
+  signal: AbortSignal
+): AsyncGenerator<StreamChunk> {
   if (!apiKey) throw new Error('Gemini API 키가 설정되지 않았습니다.')
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${settings.geminiModel}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal,
     body: JSON.stringify({
       contents: messages
         .filter((m) => m.role !== 'system')
@@ -221,8 +328,8 @@ async function* streamGemini(settings: AiSettings, apiKey: string, messages: Cha
       tools: [{ functionDeclarations: PATCH_TOOLS.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })) }]
     })
   })
-  if (!response.ok) throw new Error(`Gemini 호출 실패 (${response.status})`)
-  for await (const data of iterateSse(response)) {
+  throwIfHttpError(response, 'gemini')
+  for await (const data of iterateSse(response, signal)) {
     if (!data) continue
     const json = JSON.parse(data) as {
       candidates?: Array<{ content?: { parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }> } }>
@@ -241,43 +348,39 @@ export function geminiToolsPayload() {
   return [{ functionDeclarations: PATCH_TOOLS.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })) }]
 }
 
-async function* streamOllama(settings: AiSettings, messages: ChatMessage[]): AsyncGenerator<StreamChunk> {
+async function* streamOllama(settings: AiSettings, messages: ChatMessage[], signal: AbortSignal): AsyncGenerator<StreamChunk> {
   const base = validateOllamaBaseUrl(settings.ollamaBaseUrl)
   const response = await fetch(`${base}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal,
     body: JSON.stringify({
       model: settings.ollamaModel,
       stream: true,
       messages
     })
   })
-  if (!response.ok) throw new Error(`Ollama 호출 실패 (${response.status})`)
-  if (!response.body) throw new Error('Ollama 응답 본문이 없습니다.')
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let buf = ''
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buf += decoder.decode(value, { stream: true })
-    const lines = buf.split('\n')
-    buf = lines.pop() ?? ''
-    for (const line of lines) {
-      if (!line.trim()) continue
-      const json = JSON.parse(line) as { message?: { content?: string }; done?: boolean }
-      if (json.message?.content) yield { type: 'text', text: json.message.content }
-    }
+  throwIfHttpError(response, 'ollama')
+  for await (const line of iterateNdjson(response, signal)) {
+    const json = JSON.parse(line) as { message?: { content?: string }; done?: boolean }
+    if (json.message?.content) yield { type: 'text', text: json.message.content }
   }
   yield { type: 'done' }
 }
 
 export async function listOllamaModels(baseUrl: string): Promise<string[]> {
   const base = validateOllamaBaseUrl(baseUrl)
-  const response = await fetch(`${base}/api/tags`)
-  if (!response.ok) throw new Error(`Ollama 모델 목록을 가져오지 못했습니다 (${response.status})`)
-  const json = (await response.json()) as { models?: Array<{ name: string }> }
-  return (json.models ?? []).map((m) => m.name)
+  const timeout = createTimeoutController(15_000)
+  try {
+    const response = await fetch(`${base}/api/tags`, { signal: timeout.signal })
+    if (!response.ok) throw new ProviderHttpError(response.status, 'ollama')
+    const json = (await response.json()) as { models?: Array<{ name: string }> }
+    return (json.models ?? []).map((m) => m.name)
+  } catch (error) {
+    throw new Error(toKoreanProviderError(error, 'ollama', { timedOut: timeout.timedOut() }))
+  } finally {
+    timeout.cleanup()
+  }
 }
 
 function safeJson(text: string): Record<string, unknown> {

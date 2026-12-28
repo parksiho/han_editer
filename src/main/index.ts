@@ -10,10 +10,12 @@ import { atomicWriteFile, ensureBackup, friendlySaveError, readFileBuffer } from
 import { ProjectHub } from '../shared/refs/project-hub'
 import { extractTextFromFile } from '../shared/refs/extract-text'
 import { assertExtractPathAllowed, assertSafeProjectId } from '../shared/refs/path-guard'
-import { listOllamaModels, streamChat, type ChatMessage } from '../shared/ai/providers'
+import { listOllamaModels, streamChat, type ChatMessage, type ProviderKeys } from '../shared/ai/providers'
+import { listProviderModels, testProviderConnection } from '../shared/ai/connection'
 import { attachReferenceDataToUserMessages, buildSystemPrompt } from '../shared/ai/prompt'
 import { PromptTemplateStore } from '../shared/ai/prompt-templates'
 import { validateOllamaBaseUrl } from '../shared/ai/ollama-url'
+import { normalizeOpenAiCompatBaseUrl } from '../shared/ai/http-url'
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url))
 
@@ -25,6 +27,7 @@ const backedUp = new Set<string>()
 const dialogSelectedPaths = new Set<string>()
 let documentDirty = false
 let allowClose = false
+let activeChat: AbortController | null = null
 
 function userDataPath(...parts: string[]): string {
   return join(app.getPath('userData'), ...parts)
@@ -57,8 +60,24 @@ function loadSettings(): AiSettings {
 
 function saveSettings(settings: AiSettings): void {
   mkdirSync(app.getPath('userData'), { recursive: true })
-  const next = { ...settings, ollamaBaseUrl: validateOllamaBaseUrl(settings.ollamaBaseUrl) }
+  const next = {
+    ...settings,
+    ollamaBaseUrl: validateOllamaBaseUrl(settings.ollamaBaseUrl),
+    customBaseUrl:
+      settings.provider === 'openai-compat' || settings.customBaseUrl?.trim()
+        ? normalizeOpenAiCompatBaseUrl(settings.customBaseUrl)
+        : ''
+  }
   writeFileSync(settingsPath(), JSON.stringify(next, null, 2), 'utf8')
+}
+
+function mergeKeys(overrides?: Record<string, string>): ProviderKeys {
+  const stored = loadKeys()
+  const merged: Record<string, string> = { ...stored }
+  for (const [key, value] of Object.entries(overrides ?? {})) {
+    if (value) merged[key] = value
+  }
+  return merged
 }
 
 function encryptSecret(value: string): string {
@@ -101,8 +120,8 @@ function createWindow(): void {
     minHeight: 720,
     title: 'HWP/HWPX AI Editor',
     webPreferences: {
-      preload: existsSync(join(__dirname, '../preload/index.mjs'))
-        ? join(__dirname, '../preload/index.mjs')
+      preload: existsSync(join(__dirname, '../preload/index.cjs'))
+        ? join(__dirname, '../preload/index.cjs')
         : join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
@@ -322,6 +341,19 @@ ipcMain.handle('settings:save', async (_e, payload: { settings: AiSettings; keys
 
 ipcMain.handle('ollama:tags', async (_e, baseUrl: string) => listOllamaModels(validateOllamaBaseUrl(baseUrl || 'http://localhost:11434')))
 
+ipcMain.handle('ai:testConnection', async (_e, payload: { settings: AiSettings; keys?: Record<string, string> }) => {
+  return testProviderConnection(payload.settings, mergeKeys(payload.keys))
+})
+
+ipcMain.handle('ai:listModels', async (_e, payload: { settings: AiSettings; keys?: Record<string, string> }) => {
+  return listProviderModels(payload.settings, mergeKeys(payload.keys))
+})
+
+ipcMain.handle('ai:cancel', async () => {
+  activeChat?.abort()
+  return true
+})
+
 ipcMain.handle('projects:list', async () => hub().listProjects())
 ipcMain.handle('projects:create', async (_e, name: string) => hub().createProject(name))
 ipcMain.handle('projects:load', async (_e, id: string) => hub().load(assertSafeProjectId(id)))
@@ -417,8 +449,16 @@ ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; proj
     messages = attachReferenceDataToUserMessages(messages, parts.filter((part) => part.trim()).join('\n\n'))
   }
   const sender = event.sender
-  for await (const chunk of streamChat(settings, keys, messages)) {
-    sender.send('ai:chunk', chunk)
+  activeChat?.abort()
+  const controller = new AbortController()
+  activeChat = controller
+  try {
+    for await (const chunk of streamChat(settings, keys, messages, { signal: controller.signal })) {
+      if (sender.isDestroyed()) break
+      sender.send('ai:chunk', chunk)
+    }
+  } finally {
+    if (activeChat === controller) activeChat = null
   }
   return true
 })
