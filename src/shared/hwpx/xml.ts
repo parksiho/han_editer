@@ -121,6 +121,22 @@ export function ancestor(el: XmlElement, name: string): XmlElement | null {
   return null
 }
 
+export function isAttached(node: XmlNode, root: XmlNode): boolean {
+  let cur: XmlNode | null = node
+  while (cur) {
+    if (cur === root) return true
+    cur = cur.parentNode
+  }
+  return false
+}
+
+export function insertAfter(node: XmlNode, inserted: XmlNode): void {
+  const parent = node.parentNode
+  if (!parent) throw new Error('삽입 대상 노드의 부모가 없습니다.')
+  if (node.nextSibling) parent.insertBefore(inserted, node.nextSibling)
+  else parent.appendChild(inserted)
+}
+
 export function escapeXml(text: string): string {
   return text
     .replaceAll('&', '&amp;')

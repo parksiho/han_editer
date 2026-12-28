@@ -1,7 +1,7 @@
 import type { DocumentIndex, FormSlot, IndexedCell, IndexedParagraph, IndexedTable } from '../types'
 import { ancestor, attr, cellDirectParagraphs, cellDirectText, descendants, isElement, localName, paragraphDirectText, parseXml } from './xml'
 import type { HwpxPackage } from './package'
-import type { Element as XmlElement } from '@xmldom/xmldom'
+import type { Document as XmlDocument, Element as XmlElement } from '@xmldom/xmldom'
 
 export function sectionIndexFromPath(path: string): number {
   const m = /section(\d+)\.xml$/i.exec(path)
@@ -163,16 +163,46 @@ export function indexHwpxPackage(pkg: HwpxPackage): DocumentIndex {
   }
 }
 
-export function resolveParagraph(sectionXml: string, sectionPath: string, nodeId: string): XmlElement {
+export function isParagraphNodeId(nodeId: string): boolean {
+  return /^sec\d+:pord:\d+$/.test(nodeId)
+}
+
+export function isCellNodeId(nodeId: string): boolean {
+  return /^sec\d+:tblord:\d+:r\d+c\d+$/.test(nodeId)
+}
+
+export function resolveParagraphInDoc(doc: XmlDocument, sectionPath: string, nodeId: string): XmlElement {
   const sectionIdx = sectionIndexFromPath(sectionPath)
   const match = /^sec(\d+):pord:(\d+)$/.exec(nodeId)
   if (!match || Number(match[1]) !== sectionIdx) {
     throw new Error(`문단 nodeId 형식이 올바르지 않습니다: ${nodeId}`)
   }
-  const doc = parseXml(sectionXml)
   const para = descendants(doc, 'p')[Number(match[2])]
   if (!para || !isElement(para) || localName(para) !== 'p') {
     throw new Error(`문단 DOM을 확인할 수 없습니다: ${nodeId}`)
   }
   return para
+}
+
+export function resolveCellInDoc(doc: XmlDocument, nodeId: string): XmlElement {
+  const match = /^sec(\d+):tblord:(\d+):r(\d+)c(\d+)$/.exec(nodeId)
+  if (!match) {
+    throw new Error(`셀 nodeId 형식이 올바르지 않습니다: ${nodeId}`)
+  }
+  const table = descendants(doc, 'tbl')[Number(match[2])]
+  if (!table) throw new Error(`표를 찾을 수 없습니다: ${nodeId}`)
+  const cells = descendants(table, 'tc').filter((tc) => ancestor(tc, 'tbl') === table)
+  for (const cell of cells) {
+    const addr = descendants(cell, 'cellAddr')[0]
+    if (addr && attr(addr, 'rowAddr') === match[3] && attr(addr, 'colAddr') === match[4]) return cell
+  }
+  throw new Error(`셀 DOM을 확인할 수 없습니다: ${nodeId}`)
+}
+
+export function resolveParagraph(sectionXml: string, sectionPath: string, nodeId: string): XmlElement {
+  return resolveParagraphInDoc(parseXml(sectionXml), sectionPath, nodeId)
+}
+
+export function resolveCell(sectionXml: string, nodeId: string): XmlElement {
+  return resolveCellInDoc(parseXml(sectionXml), nodeId)
 }
