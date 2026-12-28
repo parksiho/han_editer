@@ -1,0 +1,303 @@
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, safeStorage, shell, systemPreferences } from 'electron'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { basename, extname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { DEFAULT_AI_SETTINGS, HWP_VIEW_ONLY_NOTICE, SCREEN_PERMISSION_GUIDE, type AiSettings, type CapturePermissionStatus, type PatchOp } from '../shared/types'
+import { loadHwpxPackage, saveHwpxPackage } from '../shared/hwpx/package'
+import { indexHwpxPackage } from '../shared/hwpx/indexer'
+import { PatchHistory } from '../shared/hwpx/transaction'
+import { atomicWriteFile, ensureBackup, readFileBuffer } from '../shared/hwpx/file-safety'
+import { ProjectHub } from '../shared/refs/project-hub'
+import { extractTextFromFile } from '../shared/refs/extract-text'
+import { listOllamaModels, streamChat, type ChatMessage } from '../shared/ai/providers'
+import { buildSystemPrompt } from '../shared/ai/prompt'
+
+const __dirname = fileURLToPath(new URL('.', import.meta.url))
+
+let mainWindow: BrowserWindow | null = null
+let history: PatchHistory | null = null
+let currentPath: string | null = null
+let currentKind: 'hwpx' | 'hwp' | null = null
+const backedUp = new Set<string>()
+
+function userDataPath(...parts: string[]): string {
+  return join(app.getPath('userData'), ...parts)
+}
+
+function settingsPath(): string {
+  return userDataPath('settings.json')
+}
+
+function keysPath(): string {
+  return userDataPath('keys.bin.json')
+}
+
+function hub(): ProjectHub {
+  return new ProjectHub(userDataPath('projects'))
+}
+
+function loadSettings(): AiSettings {
+  try {
+    if (!existsSync(settingsPath())) return { ...DEFAULT_AI_SETTINGS }
+    return { ...DEFAULT_AI_SETTINGS, ...(JSON.parse(readFileSync(settingsPath(), 'utf8')) as Partial<AiSettings>) }
+  } catch {
+    return { ...DEFAULT_AI_SETTINGS }
+  }
+}
+
+function saveSettings(settings: AiSettings): void {
+  mkdirSync(app.getPath('userData'), { recursive: true })
+  writeFileSync(settingsPath(), JSON.stringify(settings, null, 2), 'utf8')
+}
+
+function encryptSecret(value: string): string {
+  if (!value) return ''
+  if (!safeStorage.isEncryptionAvailable()) return Buffer.from(value, 'utf8').toString('base64')
+  return safeStorage.encryptString(value).toString('base64')
+}
+
+function decryptSecret(value: string): string {
+  if (!value) return ''
+  try {
+    if (!safeStorage.isEncryptionAvailable()) return Buffer.from(value, 'base64').toString('utf8')
+    return safeStorage.decryptString(Buffer.from(value, 'base64'))
+  } catch {
+    return ''
+  }
+}
+
+function loadKeys(): Record<string, string> {
+  if (!existsSync(keysPath())) return {}
+  const raw = JSON.parse(readFileSync(keysPath(), 'utf8')) as Record<string, string>
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(raw)) out[k] = decryptSecret(v)
+  return out
+}
+
+function saveKeys(keys: Record<string, string>): void {
+  const enc: Record<string, string> = {}
+  for (const [k, v] of Object.entries(keys)) enc[k] = encryptSecret(v)
+  writeFileSync(keysPath(), JSON.stringify(enc, null, 2), 'utf8')
+}
+
+function createWindow(): void {
+  mainWindow = new BrowserWindow({
+    width: 1440,
+    height: 920,
+    minWidth: 1100,
+    minHeight: 720,
+    title: 'HWP/HWPX AI Editor',
+    webPreferences: {
+      preload: existsSync(join(__dirname, '../preload/index.mjs'))
+        ? join(__dirname, '../preload/index.mjs')
+        : join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  })
+
+  if (process.env.ELECTRON_RENDERER_URL) {
+    mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
+  } else {
+    mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+  }
+}
+
+function capturePermission(): CapturePermissionStatus {
+  if (process.platform !== 'darwin') {
+    return { platform: process.platform, status: 'granted', needsPermission: false, guide: '' }
+  }
+  const status = systemPreferences.getMediaAccessStatus('screen')
+  return {
+    platform: 'darwin',
+    status,
+    needsPermission: status !== 'granted',
+    guide: SCREEN_PERMISSION_GUIDE
+  }
+}
+
+app.whenReady().then(() => {
+  createWindow()
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+  })
+})
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit()
+})
+
+ipcMain.handle('dialog:openDocument', async () => {
+  const result = await dialog.showOpenDialog({
+    title: 'HWP/HWPX 문서 열기',
+    filters: [{ name: '한글 문서', extensions: ['hwpx', 'hwp'] }],
+    properties: ['openFile']
+  })
+  if (result.canceled || !result.filePaths[0]) return null
+  return openDocument(result.filePaths[0])
+})
+
+async function openDocument(filePath: string) {
+  const bytes = readFileBuffer(filePath)
+  const ext = extname(filePath).toLowerCase()
+  currentPath = filePath
+  currentKind = ext === '.hwp' ? 'hwp' : 'hwpx'
+  if (currentKind === 'hwpx') {
+    const pkg = await loadHwpxPackage(bytes)
+    history = new PatchHistory(pkg, bytes)
+    return {
+      path: filePath,
+      kind: 'hwpx' as const,
+      fileName: basename(filePath),
+      bytesBase64: bytes.toString('base64'),
+      index: indexHwpxPackage(pkg)
+    }
+  }
+  history = null
+  return {
+    path: filePath,
+    kind: 'hwp' as const,
+    fileName: basename(filePath),
+    bytesBase64: bytes.toString('base64'),
+    index: null,
+    hwpNotice: HWP_VIEW_ONLY_NOTICE
+  }
+}
+
+ipcMain.handle('document:save', async () => {
+  if (!currentPath || currentKind !== 'hwpx' || !history) {
+    throw new Error('.hwpx 문서만 저장할 수 있습니다.')
+  }
+  ensureBackup(currentPath, backedUp)
+  const bytes = await saveHwpxPackage(history.current)
+  atomicWriteFile(currentPath, bytes)
+  return { path: currentPath, undoCount: history.undoCount, redoCount: history.redoCount }
+})
+
+ipcMain.handle('document:applyOps', async (_e, ops: PatchOp[]) => {
+  if (!history) throw new Error('편집 가능한 HWPX 문서가 열려 있지 않습니다.')
+  const tx = await history.applyTurn(ops)
+  const bytes = await saveHwpxPackage(history.current)
+  return {
+    txId: tx.id,
+    changes: tx.changes,
+    bytesBase64: bytes.toString('base64'),
+    index: history.index(),
+    undoCount: history.undoCount,
+    redoCount: history.redoCount
+  }
+})
+
+ipcMain.handle('document:undo', async () => {
+  if (!history) throw new Error('실행 취소할 문서가 없습니다.')
+  await history.undo()
+  const bytes = await saveHwpxPackage(history.current)
+  return {
+    bytesBase64: bytes.toString('base64'),
+    index: history.index(),
+    changes: history.allChanges(),
+    undoCount: history.undoCount,
+    redoCount: history.redoCount
+  }
+})
+
+ipcMain.handle('document:redo', async () => {
+  if (!history) throw new Error('다시 실행할 문서가 없습니다.')
+  await history.redo()
+  const bytes = await saveHwpxPackage(history.current)
+  return {
+    bytesBase64: bytes.toString('base64'),
+    index: history.index(),
+    changes: history.allChanges(),
+    undoCount: history.undoCount,
+    redoCount: history.redoCount
+  }
+})
+
+ipcMain.handle('document:previewOps', async (_e, ops: PatchOp[]) => {
+  if (!history) throw new Error('문서가 열려 있지 않습니다.')
+  return history.preview(ops)
+})
+
+ipcMain.handle('settings:get', async () => ({ settings: loadSettings(), keysPresent: Object.fromEntries(Object.entries(loadKeys()).map(([k, v]) => [k, Boolean(v)])) }))
+
+ipcMain.handle('settings:save', async (_e, payload: { settings: AiSettings; keys?: Record<string, string> }) => {
+  saveSettings(payload.settings)
+  if (payload.keys) saveKeys({ ...loadKeys(), ...payload.keys })
+  return true
+})
+
+ipcMain.handle('ollama:tags', async (_e, baseUrl: string) => listOllamaModels(baseUrl || 'http://localhost:11434'))
+
+ipcMain.handle('projects:list', async () => hub().listProjects())
+ipcMain.handle('projects:create', async (_e, name: string) => hub().createProject(name))
+ipcMain.handle('projects:load', async (_e, id: string) => hub().load(id))
+ipcMain.handle('projects:addFile', async (_e, projectId: string) => {
+  const result = await dialog.showOpenDialog({
+    title: '참고 파일 추가',
+    filters: [{ name: '참고 문서', extensions: ['txt', 'md', 'pdf', 'docx', 'hwp', 'hwpx', 'json', 'csv'] }],
+    properties: ['openFile', 'multiSelections']
+  })
+  if (result.canceled) return hub().load(projectId)
+  for (const file of result.filePaths) await hub().addReferenceFile(projectId, file)
+  return hub().load(projectId)
+})
+ipcMain.handle('projects:toggleFile', async (_e, projectId: string, fileId: string, enabled: boolean) => hub().setFileEnabled(projectId, fileId, enabled))
+ipcMain.handle('projects:removeFile', async (_e, projectId: string, fileId: string) => hub().removeFile(projectId, fileId))
+ipcMain.handle('projects:context', async (_e, projectId: string) => hub().enabledContext(projectId))
+ipcMain.handle('projects:addImage', async (_e, projectId: string, payload: { base64: string; mimeType: string; name: string; source: 'capture' | 'upload' | 'clipboard' }) => {
+  return hub().addImage(projectId, Buffer.from(payload.base64, 'base64'), payload.mimeType, payload.name, payload.source)
+})
+
+ipcMain.handle('capture:permission', async () => capturePermission())
+ipcMain.handle('capture:openSettings', async () => {
+  await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture')
+})
+ipcMain.handle('capture:screen', async () => {
+  const perm = capturePermission()
+  if (perm.needsPermission) return { ok: false, permission: perm }
+  const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 1600, height: 900 } })
+  const first = sources[0]
+  if (!first) return { ok: false, permission: perm, error: '캡처할 화면이 없습니다.' }
+  const png = first.thumbnail.toPNG()
+  return { ok: true, permission: perm, name: first.name, mimeType: 'image/png', base64: png.toString('base64') }
+})
+ipcMain.handle('image:pick', async () => {
+  const result = await dialog.showOpenDialog({
+    title: '이미지 선택',
+    filters: [{ name: '이미지', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+    properties: ['openFile']
+  })
+  if (result.canceled || !result.filePaths[0]) return null
+  const filePath = result.filePaths[0]
+  const bytes = readFileSync(filePath)
+  const ext = extname(filePath).toLowerCase()
+  const mimeType = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.gif' ? 'image/gif' : ext === '.webp' ? 'image/webp' : 'image/png'
+  return { name: basename(filePath), mimeType, base64: bytes.toString('base64') }
+})
+ipcMain.handle('image:clipboard', async () => {
+  const image = clipboard.readImage()
+  if (image.isEmpty()) return null
+  return { name: 'clipboard.png', mimeType: 'image/png', base64: image.toPNG().toString('base64') }
+})
+
+ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; projectId?: string }) => {
+  const settings = loadSettings()
+  const keys = loadKeys()
+  const messages = [...payload.messages]
+  if (history) {
+    messages.unshift({ role: 'system', content: buildSystemPrompt(history.index()) })
+  }
+  if (payload.projectId) {
+    const ctx = hub().enabledContext(payload.projectId)
+    if (ctx.trim()) messages.splice(1, 0, { role: 'system', content: `활성 참고 자료:\n${ctx}` })
+  }
+  const sender = event.sender
+  for await (const chunk of streamChat(settings, keys, messages)) {
+    sender.send('ai:chunk', chunk)
+  }
+  return true
+})
+
+ipcMain.handle('refs:extract', async (_e, filePath: string) => extractTextFromFile(filePath))

@@ -1,0 +1,222 @@
+import type { AiSettings } from '../types'
+import { PATCH_TOOLS } from './prompt'
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant'
+  content: string
+}
+
+export interface StreamChunk {
+  type: 'text' | 'tool' | 'done' | 'error'
+  text?: string
+  toolName?: string
+  toolArgs?: Record<string, unknown>
+  error?: string
+}
+
+export interface ProviderKeys {
+  openai?: string
+  anthropic?: string
+  xai?: string
+  gemini?: string
+}
+
+async function* iterateSse(response: Response): AsyncGenerator<string> {
+  if (!response.body) return
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buf = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buf += decoder.decode(value, { stream: true })
+    const parts = buf.split('\n')
+    buf = parts.pop() ?? ''
+    for (const line of parts) {
+      const trimmed = line.trim()
+      if (trimmed.startsWith('data:')) yield trimmed.slice(5).trim()
+    }
+  }
+}
+
+export async function* streamChat(
+  settings: AiSettings,
+  keys: ProviderKeys,
+  messages: ChatMessage[]
+): AsyncGenerator<StreamChunk> {
+  try {
+    if (settings.provider === 'ollama') {
+      yield* streamOllama(settings, messages)
+      return
+    }
+    if (settings.provider === 'anthropic') {
+      yield* streamAnthropic(settings, keys.anthropic ?? '', messages)
+      return
+    }
+    if (settings.provider === 'gemini') {
+      yield* streamGemini(settings, keys.gemini ?? '', messages)
+      return
+    }
+    const key = settings.provider === 'xai' ? keys.xai : keys.openai
+    const base = settings.provider === 'xai' ? 'https://api.x.ai/v1' : 'https://api.openai.com/v1'
+    const model = settings.provider === 'xai' ? settings.xaiModel : settings.openaiModel
+    yield* streamOpenAiCompat(base, key ?? '', model, messages)
+  } catch (error) {
+    yield { type: 'error', error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+async function* streamOpenAiCompat(
+  base: string,
+  apiKey: string,
+  model: string,
+  messages: ChatMessage[]
+): AsyncGenerator<StreamChunk> {
+  if (!apiKey) throw new Error('API 키가 설정되지 않았습니다.')
+  const response = await fetch(`${base}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`
+    },
+    body: JSON.stringify({
+      model,
+      stream: true,
+      messages,
+      tools: PATCH_TOOLS.map((t) => ({ type: 'function', function: t }))
+    })
+  })
+  if (!response.ok) throw new Error(`모델 호출 실패 (${response.status})`)
+  for await (const data of iterateSse(response)) {
+    if (data === '[DONE]') break
+    const json = JSON.parse(data) as {
+      choices?: Array<{ delta?: { content?: string; tool_calls?: Array<{ function?: { name?: string; arguments?: string } }> } }>
+    }
+    const delta = json.choices?.[0]?.delta
+    if (delta?.content) yield { type: 'text', text: delta.content }
+    for (const call of delta?.tool_calls ?? []) {
+      if (call.function?.name) {
+        yield {
+          type: 'tool',
+          toolName: call.function.name,
+          toolArgs: safeJson(call.function.arguments ?? '{}')
+        }
+      }
+    }
+  }
+  yield { type: 'done' }
+}
+
+async function* streamAnthropic(settings: AiSettings, apiKey: string, messages: ChatMessage[]): AsyncGenerator<StreamChunk> {
+  if (!apiKey) throw new Error('Anthropic API 키가 설정되지 않았습니다.')
+  const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n')
+  const rest = messages.filter((m) => m.role !== 'system')
+  const response = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01'
+    },
+    body: JSON.stringify({
+      model: settings.anthropicModel,
+      max_tokens: 4096,
+      stream: true,
+      system,
+      messages: rest,
+      tools: PATCH_TOOLS.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }))
+    })
+  })
+  if (!response.ok) throw new Error(`Anthropic 호출 실패 (${response.status})`)
+  for await (const data of iterateSse(response)) {
+    if (!data) continue
+    const json = JSON.parse(data) as { type?: string; delta?: { text?: string; partial_json?: string }; content_block?: { type?: string; name?: string } }
+    if (json.delta?.text) yield { type: 'text', text: json.delta.text }
+  }
+  yield { type: 'done' }
+}
+
+async function* streamGemini(settings: AiSettings, apiKey: string, messages: ChatMessage[]): AsyncGenerator<StreamChunk> {
+  if (!apiKey) throw new Error('Gemini API 키가 설정되지 않았습니다.')
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${settings.geminiModel}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: messages
+        .filter((m) => m.role !== 'system')
+        .map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
+      systemInstruction: { parts: [{ text: messages.find((m) => m.role === 'system')?.content ?? '' }] }
+    })
+  })
+  if (!response.ok) throw new Error(`Gemini 호출 실패 (${response.status})`)
+  for await (const data of iterateSse(response)) {
+    if (!data) continue
+    const json = JSON.parse(data) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> }
+    const text = json.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('')
+    if (text) yield { type: 'text', text }
+  }
+  yield { type: 'done' }
+}
+
+async function* streamOllama(settings: AiSettings, messages: ChatMessage[]): AsyncGenerator<StreamChunk> {
+  const base = settings.ollamaBaseUrl.replace(/\/$/, '') || 'http://localhost:11434'
+  const response = await fetch(`${base}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: settings.ollamaModel,
+      stream: true,
+      messages
+    })
+  })
+  if (!response.ok) throw new Error(`Ollama 호출 실패 (${response.status})`)
+  if (!response.body) throw new Error('Ollama 응답 본문이 없습니다.')
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buf = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buf += decoder.decode(value, { stream: true })
+    const lines = buf.split('\n')
+    buf = lines.pop() ?? ''
+    for (const line of lines) {
+      if (!line.trim()) continue
+      const json = JSON.parse(line) as { message?: { content?: string }; done?: boolean }
+      if (json.message?.content) yield { type: 'text', text: json.message.content }
+    }
+  }
+  yield { type: 'done' }
+}
+
+export async function listOllamaModels(baseUrl: string): Promise<string[]> {
+  const base = (baseUrl || 'http://localhost:11434').replace(/\/$/, '')
+  const response = await fetch(`${base}/api/tags`)
+  if (!response.ok) throw new Error(`Ollama 모델 목록을 가져오지 못했습니다 (${response.status})`)
+  const json = (await response.json()) as { models?: Array<{ name: string }> }
+  return (json.models ?? []).map((m) => m.name)
+}
+
+function safeJson(text: string): Record<string, unknown> {
+  try {
+    return JSON.parse(text) as Record<string, unknown>
+  } catch {
+    return {}
+  }
+}
+
+export function extractPatchOpsFromText(text: string): Array<Record<string, unknown>> {
+  const fenced = /```json\s*([\s\S]*?)```/i.exec(text)
+  const raw = fenced?.[1] ?? text
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (Array.isArray(parsed)) return parsed as Array<Record<string, unknown>>
+    if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { ops?: unknown }).ops)) {
+      return (parsed as { ops: Array<Record<string, unknown>> }).ops
+    }
+  } catch {
+    return []
+  }
+  return []
+}
