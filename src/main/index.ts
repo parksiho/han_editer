@@ -16,6 +16,7 @@ import { attachReferenceDataToUserMessages, buildSystemPrompt } from '../shared/
 import { PromptTemplateStore } from '../shared/ai/prompt-templates'
 import { validateOllamaBaseUrl } from '../shared/ai/ollama-url'
 import { normalizeOpenAiCompatBaseUrl } from '../shared/ai/http-url'
+import { abortAllInFlight, registerInFlight, unregisterInFlight } from '../shared/ai/inflight'
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url))
 
@@ -135,6 +136,11 @@ function createWindow(): void {
     void confirmClose()
   })
 
+  mainWindow.on('closed', () => {
+    abortActiveAiRequests()
+    mainWindow = null
+  })
+
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (!isAllowedAppNavigation(url)) event.preventDefault()
@@ -203,8 +209,14 @@ app.whenReady().then(() => {
 })
 
 app.on('window-all-closed', () => {
+  abortActiveAiRequests()
   if (process.platform !== 'darwin') app.quit()
 })
+
+function abortActiveAiRequests(): void {
+  abortAllInFlight()
+  activeChat = null
+}
 
 ipcMain.handle('dialog:openDocument', async () => {
   const result = await dialog.showOpenDialog({
@@ -342,15 +354,29 @@ ipcMain.handle('settings:save', async (_e, payload: { settings: AiSettings; keys
 ipcMain.handle('ollama:tags', async (_e, baseUrl: string) => listOllamaModels(validateOllamaBaseUrl(baseUrl || 'http://localhost:11434')))
 
 ipcMain.handle('ai:testConnection', async (_e, payload: { settings: AiSettings; keys?: Record<string, string> }) => {
-  return testProviderConnection(payload.settings, mergeKeys(payload.keys))
+  const controller = new AbortController()
+  registerInFlight('ai:testConnection', controller)
+  try {
+    return await testProviderConnection(payload.settings, mergeKeys(payload.keys), controller.signal)
+  } finally {
+    unregisterInFlight('ai:testConnection', controller)
+  }
 })
 
 ipcMain.handle('ai:listModels', async (_e, payload: { settings: AiSettings; keys?: Record<string, string> }) => {
-  return listProviderModels(payload.settings, mergeKeys(payload.keys))
+  const controller = new AbortController()
+  registerInFlight('ai:listModels', controller)
+  try {
+    return await listProviderModels(payload.settings, mergeKeys(payload.keys), controller.signal)
+  } finally {
+    unregisterInFlight('ai:listModels', controller)
+  }
 })
 
 ipcMain.handle('ai:cancel', async () => {
   activeChat?.abort()
+  abortAllInFlight()
+  activeChat = null
   return true
 })
 
@@ -452,12 +478,14 @@ ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; proj
   activeChat?.abort()
   const controller = new AbortController()
   activeChat = controller
+  registerInFlight('ai:chat', controller)
   try {
     for await (const chunk of streamChat(settings, keys, messages, { signal: controller.signal })) {
       if (sender.isDestroyed()) break
       sender.send('ai:chunk', chunk)
     }
   } finally {
+    unregisterInFlight('ai:chat', controller)
     if (activeChat === controller) activeChat = null
   }
   return true

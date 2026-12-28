@@ -17,7 +17,8 @@ export const MIGRATE_PRIOR_DELIVERABLE_PRESET = [
   '이전 제출본(.hwpx)의 구조화된 구역과 표를 현재 열린 새 서식의 FormSlot에 매핑하십시오.',
   '라벨·헤더·의미가 일치하는 항목만 옮기고, 이전 제출본에 없는 필드는 반드시 `[확인 필요: ○○○]` 로 남기십시오.',
   '표 행이 더 필요하면 append_table_row 로 템플릿 행을 복제해 추가하십시오.',
-  '안내/플레이스홀더 문구는 drop_guides 또는 fill_table_cell 로 정리하십시오.'
+  '안내/플레이스홀더 문구는 drop_guides 또는 fill_table_cell 로 정리하십시오.',
+  '이전 제출본 BinData 이미지 목록이 있으면 파일명·MIME·크기를 참고하고, 이미지는 참고 자료 허브의 추출 이미지를 insert_image 경로로 원본 바이너리 그대로 삽입하도록 안내하십시오.'
 ].join('\n')
 
 export interface BuildPromptOptions {

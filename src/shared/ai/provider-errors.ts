@@ -2,6 +2,7 @@ import type { AiProviderId } from '../types'
 import { HttpUrlError } from './http-url'
 import { OllamaUrlError } from './ollama-url'
 import { isAbortError } from './abort'
+import { RedirectBlockedError } from './safe-fetch'
 
 export class ProviderHttpError extends Error {
   readonly status: number
@@ -45,7 +46,7 @@ export function toKoreanProviderError(
   if (options?.timedOut) return '요청 시간이 초과되었습니다. 네트워크 상태와 제공자 응답을 확인한 뒤 다시 시도해 주세요.'
   if (options?.cancelled) return '요청이 취소되었습니다.'
   if (error instanceof ProviderHttpError) return error.message
-  if (error instanceof OllamaUrlError || error instanceof HttpUrlError) return error.message
+  if (error instanceof OllamaUrlError || error instanceof HttpUrlError || error instanceof RedirectBlockedError) return error.message
   if (error instanceof Error && /API 키/.test(error.message)) return error.message
 
   const code = errorCode(error)

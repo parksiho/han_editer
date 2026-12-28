@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, rmSync, readdirSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import type { HwpxStructuredExtract, ProjectMeta, ReferenceFileMeta, ReferenceImageMeta } from '../types'
+import { extractBinDataImagesFromHwpx, extFromMimeType, formatBinDataImageList } from '../hwpx/bindata'
 import { extractHwpxReference, extractTextFromFile } from './extract-text'
 import { formatStructuredExtract } from './format-structure'
 import { assertSafeProjectId } from './path-guard'
@@ -72,7 +73,7 @@ export class ProjectHub {
   }
 
   async addReferenceFile(projectId: string, sourcePath: string): Promise<ReferenceFileMeta> {
-    const project = this.require(projectId)
+    this.require(projectId)
     const id = uid('file')
     const ext = extname(sourcePath).toLowerCase()
     const stored = join(this.projectDir(projectId), 'files', `${id}${ext}`)
@@ -80,11 +81,24 @@ export class ProjectHub {
     let text = await extractTextFromFile(sourcePath, readFileSync(stored))
     const textPath = join(this.projectDir(projectId), 'texts', `${id}.txt`)
     let structuredPath: string | undefined
+    const extractedImageIds: string[] = []
     if (ext === '.hwpx') {
       const extracted = await extractHwpxReference(sourcePath, readFileSync(stored))
       text = extracted.text
       structuredPath = join(this.projectDir(projectId), 'texts', `${id}.structure.json`)
       writeFileSync(structuredPath, JSON.stringify(extracted.structured, null, 2), 'utf8')
+      const images = await extractBinDataImagesFromHwpx(readFileSync(stored))
+      for (const image of images) {
+        const storedImage = this.addImage(
+          projectId,
+          image.bytes,
+          image.mimeType,
+          image.fileName,
+          'hwpx-bindata',
+          { sourceFileId: id, originalPath: image.path, sha256: image.sha256 }
+        )
+        extractedImageIds.push(storedImage.id)
+      }
     }
     writeFileSync(textPath, text, 'utf8')
     const meta: ReferenceFileMeta = {
@@ -95,10 +109,12 @@ export class ProjectHub {
       addedAt: nowIso(),
       textPath,
       sourcePath: stored,
-      structuredPath
+      structuredPath,
+      extractedImageIds
     }
-    project.files.push(meta)
-    this.save(project)
+    const latest = this.require(projectId)
+    latest.files.push(meta)
+    this.save(latest)
     return meta
   }
 
@@ -118,6 +134,12 @@ export class ProjectHub {
       if (existsSync(file.sourcePath)) rmSync(file.sourcePath)
       if (existsSync(file.textPath)) rmSync(file.textPath)
       if (file.structuredPath && existsSync(file.structuredPath)) rmSync(file.structuredPath)
+      const extracted = new Set(file.extractedImageIds ?? [])
+      project.images = project.images.filter((image) => {
+        const owned = extracted.has(image.id) || image.sourceFileId === fileId
+        if (owned && existsSync(image.filePath)) rmSync(image.filePath)
+        return !owned
+      })
     }
     project.files = project.files.filter((f) => f.id !== fileId)
     this.save(project)
@@ -128,7 +150,25 @@ export class ProjectHub {
     const project = this.require(projectId)
     return project.files
       .filter((f) => f.enabled)
-      .map((f) => `# ${f.name}\n${existsSync(f.textPath) ? readFileSync(f.textPath, 'utf8') : ''}`)
+      .map((f) => {
+        const text = existsSync(f.textPath) ? readFileSync(f.textPath, 'utf8') : ''
+        const images = project.images.filter((image) => image.sourceFileId === f.id)
+        const imageBlock =
+          images.length > 0
+            ? `\n${formatBinDataImageList(
+                images.map((image) => ({
+                  path: image.originalPath ?? image.name,
+                  fileName: image.name,
+                  ext: extFromMimeType(image.mimeType),
+                  mimeType: image.mimeType,
+                  byteSize: image.byteSize ?? 0,
+                  sha256: image.sha256 ?? ''
+                })),
+                f.name
+              )}`
+            : ''
+        return `# ${f.name}\n${text}${imageBlock}`
+      })
       .join('\n\n')
   }
 
@@ -143,10 +183,17 @@ export class ProjectHub {
     return this.enabledStructuredHwpx(projectId).map((extract) => formatStructuredExtract(extract)).join('\n\n')
   }
 
-  addImage(projectId: string, bytes: Buffer, mimeType: string, name: string, source: ReferenceImageMeta['source']): ReferenceImageMeta {
+  addImage(
+    projectId: string,
+    bytes: Buffer,
+    mimeType: string,
+    name: string,
+    source: ReferenceImageMeta['source'],
+    extra?: Pick<ReferenceImageMeta, 'sourceFileId' | 'originalPath' | 'sha256'>
+  ): ReferenceImageMeta {
     const project = this.require(projectId)
     const id = uid('img')
-    const ext = mimeType.includes('jpeg') ? '.jpg' : '.png'
+    const ext = extFromMimeType(mimeType)
     const filePath = join(this.projectDir(projectId), 'images', `${id}${ext}`)
     writeFileSync(filePath, bytes)
     const meta: ReferenceImageMeta = {
@@ -155,7 +202,11 @@ export class ProjectHub {
       mimeType,
       addedAt: nowIso(),
       filePath,
-      source
+      source,
+      byteSize: bytes.length,
+      sourceFileId: extra?.sourceFileId,
+      originalPath: extra?.originalPath,
+      sha256: extra?.sha256
     }
     project.images.push(meta)
     this.save(project)

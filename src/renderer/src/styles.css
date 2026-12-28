@@ -64,5 +64,11 @@ textarea.composer { width: 100%; min-height: 84px; resize: vertical; padding: 8p
 .diff-item { border-left: 4px solid #b45309; padding-left: 8px; }
 .diff-item.added { border-color: #17663a; }
 .diff-item.deleted { border-color: #b42318; }
+.proposal-item { display: flex; gap: 8px; align-items: flex-start; padding: 8px 0; border-top: 1px solid var(--line); }
+.proposal-item:first-of-type { border-top: 0; }
+.proposal-diff { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; font-size: 13px; }
+.proposal-diff-parts { white-space: pre-wrap; line-height: 1.45; }
+.diff-del { background: rgba(207, 34, 46, 0.18); text-decoration: line-through; }
+.diff-add { background: rgba(46, 160, 67, 0.18); }
 label.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .ok-text { color: var(--ok); font-size: 13px; }
