@@ -164,81 +164,55 @@ function createTab(doc: XmlElement['ownerDocument'], attrs?: Record<string, stri
   return tab
 }
 
-function ensureTextHost(run: XmlElement): XmlElement {
-  const existing = childElements(run, 't')[0]
-  if (existing) return existing
-  const t = run.ownerDocument!.createElement('hp:t')
-  const firstControl = childElements(run).find((el) => RUN_CONTROLS.has(localName(el)))
-  if (firstControl) run.insertBefore(t, firstControl)
-  else run.appendChild(t)
-  return t
+const MAX_DIFF_PRODUCT = 250_000
+const MAX_DIFF_LENGTH = 4_000
+
+interface TextHunk {
+  oldStart: number
+  oldEnd: number
+  insert: string
 }
 
-function appendAtomNode(run: XmlElement, atom: { kind: AtomKind; text: string; tabAttrs?: Record<string, string> }): void {
-  const doc = run.ownerDocument!
-  const host = ensureTextHost(run)
-  if (atom.kind === 'text') {
-    host.appendChild(doc.createTextNode(atom.text))
-    return
-  }
-  if (atom.kind === 'tab') {
-    host.appendChild(createTab(doc, atom.tabAttrs))
-    return
-  }
-  if (atom.kind === 'break') {
-    host.appendChild(doc.createElement('hp:lineBreak'))
-    return
-  }
-  if (atom.kind === 'nbsp') {
-    host.appendChild(doc.createElement('hp:nbSpace'))
-    return
-  }
-  host.appendChild(doc.createElement('hp:fwSpace'))
+interface CharRef {
+  atom: Atom
+  offset: number
 }
 
-function clearRunTextFlow(run: XmlElement): void {
-  const remove: XmlNode[] = []
-  for (let i = 0; i < run.childNodes.length; i++) {
-    const child = run.childNodes.item(i)
-    if (!child) continue
-    if (child.nodeType === 3) {
-      remove.push(child)
-      continue
-    }
-    if (!isElement(child)) continue
-    const name = localName(child)
-    if (name === 't' || name === 'tab' || isBreakName(name)) remove.push(child)
-  }
-  for (const node of remove) run.removeChild(node)
+function createInlineNode(doc: XmlElement['ownerDocument'], kind: AtomKind, text: string, tabAttrs?: Record<string, string>): XmlNode {
+  if (kind === 'text') return doc!.createTextNode(text)
+  if (kind === 'tab') return createTab(doc, tabAttrs)
+  if (kind === 'break') return doc!.createElement('hp:lineBreak')
+  if (kind === 'nbsp') return doc!.createElement('hp:nbSpace')
+  return doc!.createElement('hp:fwSpace')
 }
 
-function atomsFromPlainText(text: string, run: XmlElement): Array<{ kind: AtomKind; text: string; run: XmlElement; tabAttrs?: Record<string, string> }> {
-  const out: Array<{ kind: AtomKind; text: string; run: XmlElement; tabAttrs?: Record<string, string> }> = []
+function plainPieces(text: string): Array<{ kind: AtomKind; text: string }> {
+  const out: Array<{ kind: AtomKind; text: string }> = []
   let buffer = ''
   const flush = () => {
     if (!buffer) return
-    out.push({ kind: 'text', text: buffer, run })
+    out.push({ kind: 'text', text: buffer })
     buffer = ''
   }
   for (const ch of text) {
     if (ch === '\t') {
       flush()
-      out.push({ kind: 'tab', text: '\t', run })
+      out.push({ kind: 'tab', text: '\t' })
       continue
     }
     if (ch === '\n') {
       flush()
-      out.push({ kind: 'break', text: '\n', run })
+      out.push({ kind: 'break', text: '\n' })
       continue
     }
     if (ch === DIRECT_EDIT_NBSPACE) {
       flush()
-      out.push({ kind: 'nbsp', text: DIRECT_EDIT_NBSPACE, run })
+      out.push({ kind: 'nbsp', text: DIRECT_EDIT_NBSPACE })
       continue
     }
     if (ch === DIRECT_EDIT_FWSPACE) {
       flush()
-      out.push({ kind: 'fwspace', text: DIRECT_EDIT_FWSPACE, run })
+      out.push({ kind: 'fwspace', text: DIRECT_EDIT_FWSPACE })
       continue
     }
     buffer += ch
@@ -247,14 +221,202 @@ function atomsFromPlainText(text: string, run: XmlElement): Array<{ kind: AtomKi
   return out
 }
 
-function insertionRun(atoms: Atom[], prefix: number, runs: XmlElement[]): XmlElement {
-  let cursor = 0
+function charMap(atoms: Atom[]): CharRef[] {
+  const out: CharRef[] = []
   for (const atom of atoms) {
-    const next = cursor + atom.text.length
-    if (prefix <= next) return atom.run
-    cursor = next
+    for (let i = 0; i < atom.text.length; i++) out.push({ atom, offset: i })
   }
-  return atoms[atoms.length - 1]?.run ?? runs[0]
+  return out
+}
+
+function runAtChar(map: CharRef[], index: number, runs: XmlElement[]): XmlElement {
+  if (map.length === 0) return runs[0]
+  if (index < 0) return map[0].atom.run
+  if (index >= map.length) return map[map.length - 1].atom.run
+  return map[index].atom.run
+}
+
+function insertionRunAt(map: CharRef[], index: number, runs: XmlElement[]): XmlElement {
+  // Pure insertion uses the following character's run when one exists, otherwise the last text run.
+  if (index < map.length) return map[index].atom.run
+  return runAtChar(map, map.length - 1, runs)
+}
+
+function replacementRunAt(map: CharRef[], start: number, runs: XmlElement[]): XmlElement {
+  return runAtChar(map, start, runs)
+}
+
+function prefixSuffixHunk(oldText: string, newText: string): TextHunk[] {
+  const prefix = commonPrefixLength(oldText, newText)
+  const suffix = commonSuffixLength(oldText, newText, prefix)
+  if (prefix === oldText.length && prefix === newText.length) return []
+  return [{ oldStart: prefix, oldEnd: oldText.length - suffix, insert: newText.slice(prefix, newText.length - suffix) }]
+}
+
+function diffHunks(oldText: string, newText: string): TextHunk[] {
+  if (oldText === newText) return []
+  if (
+    oldText.length > MAX_DIFF_LENGTH ||
+    newText.length > MAX_DIFF_LENGTH ||
+    oldText.length * newText.length > MAX_DIFF_PRODUCT
+  ) {
+    return prefixSuffixHunk(oldText, newText)
+  }
+
+  const rows = oldText.length + 1
+  const cols = newText.length + 1
+  const dp: Uint32Array[] = Array.from({ length: rows }, () => new Uint32Array(cols))
+  for (let i = 1; i < rows; i++) {
+    for (let j = 1; j < cols; j++) {
+      dp[i][j] = oldText[i - 1] === newText[j - 1] ? dp[i - 1][j - 1] + 1 : Math.max(dp[i - 1][j], dp[i][j - 1])
+    }
+  }
+
+  const matches: Array<{ oldIndex: number; newIndex: number }> = []
+  let i = oldText.length
+  let j = newText.length
+  while (i > 0 && j > 0) {
+    if (oldText[i - 1] === newText[j - 1]) {
+      matches.push({ oldIndex: i - 1, newIndex: j - 1 })
+      i -= 1
+      j -= 1
+    } else if (dp[i - 1][j] >= dp[i][j - 1]) {
+      i -= 1
+    } else {
+      j -= 1
+    }
+  }
+  matches.reverse()
+
+  const hunks: TextHunk[] = []
+  let oldCursor = 0
+  let newCursor = 0
+  for (const match of matches) {
+    if (match.oldIndex > oldCursor || match.newIndex > newCursor) {
+      hunks.push({
+        oldStart: oldCursor,
+        oldEnd: match.oldIndex,
+        insert: newText.slice(newCursor, match.newIndex)
+      })
+    }
+    oldCursor = match.oldIndex + 1
+    newCursor = match.newIndex + 1
+  }
+  if (oldCursor < oldText.length || newCursor < newText.length) {
+    hunks.push({ oldStart: oldCursor, oldEnd: oldText.length, insert: newText.slice(newCursor) })
+  }
+  return hunks
+}
+
+function hostForAtom(atom: Atom): XmlElement {
+  if (atom.node.nodeType === 3) return atom.node.parentNode as XmlElement
+  const parent = atom.node.parentNode
+  if (parent && isElement(parent) && localName(parent) === 't') return parent
+  return atom.run
+}
+
+function lastTextHost(run: XmlElement): XmlElement | null {
+  const hosts = childElements(run, 't')
+  return hosts.length > 0 ? hosts[hosts.length - 1] : null
+}
+
+function ensureTrailingTextHost(run: XmlElement): XmlElement {
+  const existing = lastTextHost(run)
+  if (existing) return existing
+  const t = run.ownerDocument!.createElement('hp:t')
+  run.appendChild(t)
+  return t
+}
+
+function deleteRange(map: CharRef[], start: number, end: number): void {
+  for (let i = end - 1; i >= start; i--) {
+    const ref = map[i]
+    const atom = ref.atom
+    if (atom.kind === 'text' && atom.node.nodeType === 3) {
+      const value = atom.node.nodeValue ?? ''
+      atom.node.nodeValue = value.slice(0, ref.offset) + value.slice(ref.offset + 1)
+      atom.text = atom.node.nodeValue ?? ''
+      continue
+    }
+    if (atom.node.parentNode) atom.node.parentNode.removeChild(atom.node)
+    atom.text = ''
+  }
+}
+
+function insertPiecesAt(run: XmlElement, map: CharRef[], index: number, pieces: Array<{ kind: AtomKind; text: string }>): void {
+  if (pieces.length === 0) return
+  const doc = run.ownerDocument!
+  let host: XmlElement
+  let before: XmlNode | null = null
+
+  const at = index < map.length ? map[index] : null
+  if (at && at.atom.run === run) {
+    if (at.atom.kind === 'text' && at.atom.node.nodeType === 3 && at.offset > 0) {
+      const value = at.atom.node.nodeValue ?? ''
+      const after = doc.createTextNode(value.slice(at.offset))
+      at.atom.node.nodeValue = value.slice(0, at.offset)
+      at.atom.node.parentNode!.insertBefore(after, at.atom.node.nextSibling)
+      host = after.parentNode as XmlElement
+      before = after
+    } else {
+      host = hostForAtom(at.atom)
+      before = at.atom.node.nodeType === 3 ? at.atom.node : at.atom.node
+      if (host === run) {
+        const created = doc.createElement('hp:t')
+        run.insertBefore(created, at.atom.node)
+        host = created
+        before = null
+      }
+    }
+  } else {
+    let prev: CharRef | null = null
+    for (let i = Math.min(index, map.length) - 1; i >= 0; i--) {
+      if (map[i].atom.run === run) {
+        prev = map[i]
+        break
+      }
+    }
+    if (prev) {
+      host = hostForAtom(prev.atom)
+      if (host === run) host = ensureTrailingTextHost(run)
+      before = null
+    } else {
+      const nextInRun = map.find((ref) => ref.atom.run === run)
+      if (nextInRun) {
+        host = hostForAtom(nextInRun.atom)
+        before = nextInRun.atom.node
+        if (host === run) {
+          const created = doc.createElement('hp:t')
+          run.insertBefore(created, nextInRun.atom.node)
+          host = created
+          before = null
+        }
+      } else {
+        host = ensureTrailingTextHost(run)
+      }
+    }
+  }
+
+  for (const piece of pieces) {
+    const node = createInlineNode(doc, piece.kind, piece.text)
+    if (before && before.parentNode === host) host.insertBefore(node, before)
+    else host.appendChild(node)
+  }
+}
+
+function applyHunk(para: XmlElement, hunk: TextHunk): void {
+  const collected = collectDirectEditAtoms(para)
+  if (!collected.ok) throw new Error(collected.reason)
+  const runs = directRuns(para)
+  const map = charMap(collected.atoms)
+  const run =
+    hunk.oldStart === hunk.oldEnd
+      ? insertionRunAt(map, hunk.oldStart, runs)
+      : replacementRunAt(map, hunk.oldStart, runs)
+  if (hunk.oldEnd > hunk.oldStart) deleteRange(map, hunk.oldStart, hunk.oldEnd)
+  const refreshed = collectDirectEditAtoms(para)
+  if (!refreshed.ok) throw new Error(refreshed.reason)
+  insertPiecesAt(run, charMap(refreshed.atoms), hunk.oldStart, plainPieces(hunk.insert))
 }
 
 export function writeDirectEditParagraph(para: XmlElement, newText: string): void {
@@ -266,48 +428,8 @@ export function writeDirectEditParagraph(para: XmlElement, newText: string): voi
   const oldText = collected.text
   if (oldText === clean) return
 
-  const prefix = commonPrefixLength(oldText, clean)
-  const suffix = commonSuffixLength(oldText, clean, prefix)
-  const oldMidStart = prefix
-  const oldMidEnd = oldText.length - suffix
-  const newMid = clean.slice(prefix, clean.length - suffix)
-
-  const prefixAtoms: Atom[] = []
-  const suffixAtoms: Atom[] = []
-  let cursor = 0
-  for (const atom of collected.atoms) {
-    const start = cursor
-    const end = cursor + atom.text.length
-    cursor = end
-    if (end <= oldMidStart) {
-      prefixAtoms.push(atom)
-      continue
-    }
-    if (start >= oldMidEnd) {
-      suffixAtoms.push(atom)
-      continue
-    }
-    if (atom.kind === 'text') {
-      const localStart = Math.max(0, oldMidStart - start)
-      const localEnd = Math.min(atom.text.length, oldMidEnd - start)
-      if (localStart > 0) prefixAtoms.push({ ...atom, text: atom.text.slice(0, localStart) })
-      if (localEnd < atom.text.length) suffixAtoms.push({ ...atom, text: atom.text.slice(localEnd) })
-    }
-  }
-
-  const targetRun = insertionRun(collected.atoms, prefix, runs)
-  const nextAtoms = [
-    ...prefixAtoms.map((atom) => ({ kind: atom.kind, text: atom.text, run: atom.run, tabAttrs: atom.tabAttrs })),
-    ...atomsFromPlainText(newMid, targetRun),
-    ...suffixAtoms.map((atom) => ({ kind: atom.kind, text: atom.text, run: atom.run, tabAttrs: atom.tabAttrs }))
-  ]
-
-  for (const run of runs) clearRunTextFlow(run)
-  if (nextAtoms.length === 0) {
-    ensureTextHost(runs[0])
-  } else {
-    for (const atom of nextAtoms) appendAtomNode(atom.run, atom)
-  }
+  const hunks = diffHunks(oldText, clean)
+  for (let i = hunks.length - 1; i >= 0; i--) applyHunk(para, hunks[i])
 
   for (const child of childElements(para, 'linesegarray')) para.removeChild(child)
 }

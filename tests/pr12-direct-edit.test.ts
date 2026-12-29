@@ -322,6 +322,66 @@ describe('PR12 direct document edit', () => {
     expect(readable.ok && readable.text).toBe('샘플 EMS 한 줄 서식')
   })
 
+  it('keeps text between controls and footnote order when editing in place', async () => {
+    const bytes = readFileSync(fixturePath)
+    const pkg = await loadHwpxPackage(bytes)
+    const xml = pkg.getText('Contents/section0.xml')
+    const marked = xml.replace(
+      '<hp:run charPrIDRef="0"><hp:t>본 문서는 가상 기관의 에너지관리시스템(EMS) 구축 과제 산출 서식 예시입니다. 수행기관은 (주)샘플기업입니다.</hp:t></hp:run>',
+      '<hp:run charPrIDRef="0"><hp:t>앞AAA</hp:t><hp:ctrl><hp:footNote><hp:subList><hp:p id="3901" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="0"><hp:t>각주본문</hp:t></hp:run></hp:p></hp:subList></hp:footNote></hp:ctrl><hp:t>가운데BBB</hp:t><hp:pic id="8002"></hp:pic><hp:t>뒤CCC</hp:t></hp:run>'
+    )
+    expect(marked).not.toBe(xml)
+    pkg.setData('Contents/section0.xml', marked)
+    const history = new PatchHistory(pkg, bytes)
+    const target = history.index().paragraphs.find((p) => p.text.includes('앞AAA') && p.text.includes('가운데BBB'))
+    expect(target).toBeTruthy()
+    await history.applyTurn([buildDirectEditOp(target!.nodeId, '앞AAA가운데수정BBB뒤CCC')])
+    const after = history.current.getText('Contents/section0.xml')
+    const runXml = after.slice(after.indexOf('앞AAA') - 80, after.indexOf('뒤CCC') + 20)
+    expect(runXml.indexOf('앞AAA')).toBeLessThan(runXml.indexOf('<hp:ctrl>'))
+    expect(runXml.indexOf('<hp:ctrl>')).toBeLessThan(runXml.indexOf('가운데수정BBB'))
+    expect(runXml.indexOf('가운데수정BBB')).toBeLessThan(runXml.indexOf('<hp:pic'))
+    expect(runXml.indexOf('<hp:pic')).toBeLessThan(runXml.indexOf('뒤CCC'))
+    expect(after).toContain('각주본문')
+  })
+
+  it('keeps the later run style when replacing the first character across a run boundary', async () => {
+    const bytes = readFileSync(fixturePath)
+    const pkg = await loadHwpxPackage(bytes)
+    const history = new PatchHistory(pkg, bytes)
+    const beforeDoc = parseXml(history.current.getText('Contents/section0.xml'))
+    const title = descendants(beforeDoc, 'p')[0]
+    const runs = directRuns(title)
+    const first = childElements(runs[1], 't').map((t) => t.textContent ?? '').join('')
+    const second = childElements(runs[2], 't').map((t) => t.textContent ?? '').join('')
+    expect(second.startsWith(' ')).toBe(true)
+    await history.applyTurn([buildDirectEditOp('sec0:pord:0', `${first}X${second.slice(1)}`)])
+    const afterDoc = parseXml(history.current.getText('Contents/section0.xml'))
+    const afterRuns = directRuns(descendants(afterDoc, 'p')[0])
+    expect(attr(afterRuns[2], 'charPrIDRef')).toBe('0')
+    expect(childElements(afterRuns[2], 't').map((t) => t.textContent ?? '').join('').startsWith('X')).toBe(true)
+    expect(childElements(afterRuns[1], 't').map((t) => t.textContent ?? '').join('')).toBe(first)
+  })
+
+  it('applies disjoint direct-edit hunks without flattening the unchanged middle run text', async () => {
+    const bytes = readFileSync(fixturePath)
+    const pkg = await loadHwpxPackage(bytes)
+    const history = new PatchHistory(pkg, bytes)
+    const beforeDoc = parseXml(history.current.getText('Contents/section0.xml'))
+    const title = descendants(beforeDoc, 'p')[0]
+    const runs = directRuns(title)
+    const first = childElements(runs[1], 't').map((t) => t.textContent ?? '').join('')
+    const second = childElements(runs[2], 't').map((t) => t.textContent ?? '').join('')
+    const next = `${first.replace('샘플', '예시')}${second.replace('서식', '양식')}`
+    await history.applyTurn([buildDirectEditOp('sec0:pord:0', next)])
+    const afterDoc = parseXml(history.current.getText('Contents/section0.xml'))
+    const afterRuns = directRuns(descendants(afterDoc, 'p')[0])
+    expect(childElements(afterRuns[1], 't').map((t) => t.textContent ?? '').join('')).toContain('예시 EMS 구축 과제')
+    expect(childElements(afterRuns[2], 't').map((t) => t.textContent ?? '').join('')).toContain('양식')
+    expect(attr(afterRuns[1], 'charPrIDRef')).toBe('1')
+    expect(attr(afterRuns[2], 'charPrIDRef')).toBe('0')
+  })
+
   it('refuses paragraphs that have no editable run', async () => {
     const bytes = readFileSync(fixturePath)
     const pkg = await loadHwpxPackage(bytes)
