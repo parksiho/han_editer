@@ -5,6 +5,7 @@ import { normalizeOpenAiCompatBaseUrl } from './http-url'
 import { validateOllamaBaseUrl } from './ollama-url'
 import { ProviderHttpError, toKoreanProviderError } from './provider-errors'
 import { safeFetch } from './safe-fetch'
+import { streamChatGptResponses } from './chatgpt-responses'
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant'
@@ -30,6 +31,7 @@ export interface ProviderKeys {
 export interface StreamChatOptions {
   signal?: AbortSignal
   timeoutMs?: number
+  chatgptAccessToken?: string
 }
 
 function abortError(): Error {
@@ -144,6 +146,10 @@ export async function* streamChat(
     if (settings.provider === 'openai-compat') {
       const base = normalizeOpenAiCompatBaseUrl(settings.customBaseUrl)
       yield* streamOpenAiCompat(base, keys.custom ?? '', settings.customModel, messages, timeout.signal, 'openai-compat', false, timeout.reset)
+      return
+    }
+    if (settings.provider === 'chatgpt') {
+      yield* streamChatGptResponses(options?.chatgptAccessToken ?? '', settings.chatgptModel, messages, timeout.signal, timeout.reset)
       return
     }
     const key = settings.provider === 'xai' ? keys.xai : keys.openai

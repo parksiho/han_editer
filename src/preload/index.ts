@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AiSettings, HwpxStructuredExtract, PatchOp, PromptTemplate } from '../shared/types'
+import type { AiSettings, ChatGptPublicStatus, HwpxStructuredExtract, PatchOp, PromptTemplate } from '../shared/types'
 
 const api = {
   openDocument: () => ipcRenderer.invoke('dialog:openDocument'),
@@ -15,6 +15,14 @@ const api = {
   testConnection: (payload: { settings: AiSettings; keys?: Record<string, string> }) => ipcRenderer.invoke('ai:testConnection', payload),
   listModels: (payload: { settings: AiSettings; keys?: Record<string, string> }) => ipcRenderer.invoke('ai:listModels', payload),
   cancelChat: () => ipcRenderer.invoke('ai:cancel'),
+  chatgptStatus: () => ipcRenderer.invoke('chatgpt:status') as Promise<ChatGptPublicStatus>,
+  chatgptSignIn: (payload?: { clientId?: string; newProfile?: boolean; enablePlanUsage?: boolean }) =>
+    ipcRenderer.invoke('chatgpt:signIn', payload) as Promise<{ ok: boolean; error?: string; status: ChatGptPublicStatus }>,
+  chatgptCancelSignIn: () => ipcRenderer.invoke('chatgpt:cancelSignIn') as Promise<ChatGptPublicStatus>,
+  chatgptSignOut: () =>
+    ipcRenderer.invoke('chatgpt:signOut') as Promise<{ ok: boolean; status: ChatGptPublicStatus; revocationConfirmed: boolean; message?: string }>,
+  chatgptWelcomeSeen: () => ipcRenderer.invoke('chatgpt:welcomeSeen') as Promise<ChatGptPublicStatus>,
+  chatgptOpenUsage: () => ipcRenderer.invoke('chatgpt:openUsage') as Promise<boolean>,
   listProjects: () => ipcRenderer.invoke('projects:list'),
   createProject: (name: string) => ipcRenderer.invoke('projects:create', name),
   loadProject: (id: string) => ipcRenderer.invoke('projects:load', id),

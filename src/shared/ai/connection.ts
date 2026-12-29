@@ -5,6 +5,7 @@ import { validateOllamaBaseUrl } from './ollama-url'
 import { ProviderHttpError, toKoreanProviderError } from './provider-errors'
 import { safeFetch } from './safe-fetch'
 import type { ProviderKeys } from './providers'
+import { listChatGptModels } from './chatgpt-responses'
 
 export interface ConnectionTestResult {
   ok: boolean
@@ -116,10 +117,27 @@ function parseModels(provider: AiProviderId, json: unknown): string[] {
 export async function testProviderConnection(
   settings: AiSettings,
   keys: ProviderKeys,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  chatgptAccessToken?: string
 ): Promise<ConnectionTestResult> {
   const started = Date.now()
   try {
+    if (settings.provider === 'chatgpt') {
+      if (!chatgptAccessToken) throw new Error('ChatGPT 계정으로 로그인해 주세요.')
+      const timeout = createTimeoutController(CONNECTION_TIMEOUT_MS, signal)
+      try {
+        const models = await listChatGptModels(chatgptAccessToken, timeout.signal)
+        const latencyMs = Date.now() - started
+        return {
+          ok: true,
+          latencyMs,
+          status: 200,
+          message: `연결 성공 (${latencyMs}ms, 모델 ${models.length}개)`
+        }
+      } finally {
+        timeout.cleanup()
+      }
+    }
     const response = await fetchProvider(settings, keys, CONNECTION_TIMEOUT_MS, 'test', signal)
     const latencyMs = Date.now() - started
     return {
@@ -140,9 +158,20 @@ export async function testProviderConnection(
 export async function listProviderModels(
   settings: AiSettings,
   keys: ProviderKeys,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  chatgptAccessToken?: string
 ): Promise<ModelListResult> {
   try {
+    if (settings.provider === 'chatgpt') {
+      if (!chatgptAccessToken) throw new Error('ChatGPT 계정으로 로그인해 주세요.')
+      const timeout = createTimeoutController(MODEL_LIST_TIMEOUT_MS, signal)
+      try {
+        const models = await listChatGptModels(chatgptAccessToken, timeout.signal)
+        return { ok: true, models: models.map((model) => model.slug) }
+      } finally {
+        timeout.cleanup()
+      }
+    }
     const response = await fetchProvider(settings, keys, MODEL_LIST_TIMEOUT_MS, 'models', signal)
     const json = (await response.json()) as unknown
     return { ok: true, models: parseModels(settings.provider, json) }

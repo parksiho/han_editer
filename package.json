@@ -24,6 +24,7 @@
     "@rhwp/core": "^0.9.3",
     "@xmldom/xmldom": "^0.9.12",
     "electron-builder": "^26.4.0",
+    "jose": "^6.3.1",
     "jszip": "^3.10.1",
     "mammoth": "^1.11.0",
     "react": "^19.2.3",

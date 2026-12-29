@@ -14,6 +14,7 @@
 - 프로젝트 단위 참고 파일(TXT, MD, PDF, DOCX, HWP, HWPX, JSON, CSV)과 참조 ON/OFF
 - 화면 캡처, 이미지 파일, 클립보드 붙여넣기 (macOS 화면 기록 권한 안내 포함)
 - OpenAI, Anthropic, xAI, Gemini API 키는 Electron `safeStorage`로 저장
+- ChatGPT 계정 제공자: API 키 없이 Sign in with ChatGPT로 로그인해 구독 사용량으로 Responses API를 호출
 - Ollama 기본 주소는 `http://localhost:11434`이며 설정에서 변경 가능
 - 참고 자료에 없는 수치는 `[확인 필요: ○○○]` 자리표시자로 남기도록 시스템 프롬프트에 고정
 - `append_table_row`로 템플릿 행을 복제해 표를 늘리고, `drop_guides`로 작성 안내/플레이스홀더를 정리
@@ -78,7 +79,7 @@ Windows 설치 파일은 Windows 또는 해당 타깃 빌드 환경에서 생성
 3. 화면 캡처, 이미지 파일, 클립보드 붙여넣기로 이미지를 허브에 모읍니다.
 4. AI 채팅에 서식 작성을 지시합니다. 제안 카드에서 대상 `nodeId`를 확인한 뒤 적용하거나 거절합니다.
 5. **저장**하면 `.hwpx`만 원본 경로에 기록됩니다. 첫 저장 전에 `*.bak.hwpx` 백업이 생성됩니다.
-6. **AI 설정**에서 외부 API 키 또는 Ollama 주소/모델을 지정합니다.
+6. **AI 설정**에서 외부 API 키, ChatGPT 계정 로그인, 또는 Ollama 주소/모델을 지정합니다. ChatGPT 계정은 **Continue with ChatGPT**로 시스템 브라우저에서 로그인합니다.
 
 macOS에서 화면 캡처가 거부되면 **시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음**에서 앱을 허용한 뒤 재시작하세요.
 
@@ -109,6 +110,7 @@ MIT. 자세한 내용은 [LICENSE](LICENSE)를 참고하세요.
 - `@xmldom/xmldom` — MIT
 - `mammoth` — BSD-2-Clause
 - `unpdf` — MIT
+- `jose` — MIT
 - Electron, React, Vite, electron-vite, electron-builder, Vitest — MIT 계열
 
 "한글", "한컴", "HWP", "HWPX"는 주식회사 한글과컴퓨터의 등록 상표입니다. 이 프로젝트는 한글과컴퓨터와 제휴 관계가 없습니다.
