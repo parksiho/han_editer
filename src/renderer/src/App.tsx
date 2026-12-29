@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { AiSettings, DocumentChange, DocumentIndex, OpenDocumentResult, PatchOp, PatchPreview, ProjectMeta, PromptTemplate } from '../../shared/types'
+import type { AiSettings, ChatGptPublicStatus, DocumentChange, DocumentIndex, OpenDocumentResult, PatchOp, PatchPreview, ProjectMeta, PromptTemplate } from '../../shared/types'
 import { BUILTIN_PROMPT_PRESET_IDS, DEFAULT_AI_SETTINGS } from '../../shared/types'
 import { DiffNavigator, findTextPage, highlightColor } from '../../shared/diff/navigator'
 import { allSelected, diffText, filterSelectedOps, localProposalPreview } from '../../shared/diff/text-diff'
@@ -22,7 +22,17 @@ function modelField(provider: AiSettings['provider']): keyof AiSettings {
   if (provider === 'gemini') return 'geminiModel'
   if (provider === 'ollama') return 'ollamaModel'
   if (provider === 'openai-compat') return 'customModel'
+  if (provider === 'chatgpt') return 'chatgptModel'
   return 'openaiModel'
+}
+
+const EMPTY_CHATGPT_STATUS: ChatGptPublicStatus = {
+  signedIn: false,
+  planUsageEnabled: false,
+  encryptionAvailable: true,
+  welcomeSeen: true,
+  accountLabel: '',
+  accounts: []
 }
 
 function b64ToBytes(b64: string): Uint8Array {
@@ -63,6 +73,10 @@ export default function App() {
   const [models, setModels] = useState<string[]>([])
   const [modelListError, setModelListError] = useState('')
   const [connectionStatus, setConnectionStatus] = useState('')
+  const [chatgptStatus, setChatgptStatus] = useState<ChatGptPublicStatus>(EMPTY_CHATGPT_STATUS)
+  const [chatgptBusy, setChatgptBusy] = useState(false)
+  const [chatgptWelcomeOpen, setChatgptWelcomeOpen] = useState(false)
+  const [chatgptLimitOpen, setChatgptLimitOpen] = useState(false)
   const [status, setStatus] = useState('문서를 열어 주세요.')
   const [errorBanner, setErrorBanner] = useState('')
   const [targetNodeId, setTargetNodeId] = useState('')
@@ -90,7 +104,13 @@ export default function App() {
   const currentSvg = svgs[page] ?? ''
 
   useEffect(() => {
-    window.hanEditor.getSettings().then((res: { settings: AiSettings }) => setSettings(res.settings))
+    window.hanEditor.getSettings().then((res: { settings: AiSettings; chatgpt?: ChatGptPublicStatus }) => {
+      setSettings(res.settings)
+      if (res.chatgpt) {
+        setChatgptStatus(res.chatgpt)
+        if (res.chatgpt.signedIn && res.chatgpt.planUsageEnabled && !res.chatgpt.welcomeSeen) setChatgptWelcomeOpen(true)
+      }
+    })
     window.hanEditor.listProjects().then(setProjects)
     window.hanEditor.listPromptTemplates().then(setTemplates)
   }, [])
@@ -140,7 +160,9 @@ export default function App() {
         setProposal({ ops: streamedOpsRef.current, raw: c.toolName })
       }
       if (c.type === 'error') {
-        rollbackFailedStream(c.error ?? 'AI 오류')
+        const message = c.error ?? 'AI 오류'
+        rollbackFailedStream(message)
+        if (/사용량 한도/.test(message)) setChatgptLimitOpen(true)
       }
     })
     return () => {
@@ -237,6 +259,38 @@ export default function App() {
       syncDiff(res.changes)
     } catch (error) {
       showError(error, '다시 실행에 실패했습니다.')
+    }
+  }
+
+  async function signInChatGpt(payload?: { clientId?: string; newProfile?: boolean; enablePlanUsage?: boolean }) {
+    setChatgptBusy(true)
+    try {
+      const result = await window.hanEditor.chatgptSignIn(payload)
+      setChatgptStatus(result.status)
+      if (!result.ok) {
+        showError(new Error(result.error ?? 'ChatGPT 로그인에 실패했습니다.'), 'ChatGPT 로그인 실패')
+        return
+      }
+      if (result.status.signedIn && result.status.planUsageEnabled && !result.status.welcomeSeen) {
+        setChatgptWelcomeOpen(true)
+      }
+    } catch (error) {
+      showError(error, 'ChatGPT 로그인에 실패했습니다.')
+    } finally {
+      setChatgptBusy(false)
+    }
+  }
+
+  async function signOutChatGpt() {
+    setChatgptBusy(true)
+    try {
+      const result = await window.hanEditor.chatgptSignOut()
+      setChatgptStatus(result.status)
+      if (result.message) showError(new Error(result.message), result.message)
+    } catch (error) {
+      showError(error, 'ChatGPT 로그아웃에 실패했습니다.')
+    } finally {
+      setChatgptBusy(false)
     }
   }
 
@@ -630,6 +684,12 @@ export default function App() {
                   </div>
                 </div>
               )}
+              {settings.provider === 'chatgpt' && chatgptStatus.signedIn && chatgptStatus.planUsageEnabled && (
+                <div className="chatgpt-plan-row">
+                  <span>Using ChatGPT plan</span>
+                  <button type="button" onClick={() => void window.hanEditor.chatgptOpenUsage()}>Manage usage</button>
+                </div>
+              )}
               <textarea className="composer" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="예: 참고 자료를 바탕으로 과제명과 수행기관 칸을 채워 주세요." />
               {chatError && <div className="error-banner"><span>{chatError}</span></div>}
               <div className="row">
@@ -653,9 +713,57 @@ export default function App() {
                 <option value="gemini">Gemini</option>
                 <option value="ollama">Ollama</option>
                 <option value="openai-compat">OpenAI-compatible Custom Base URL</option>
+                <option value="chatgpt">ChatGPT 계정</option>
               </select>
             </label>
-            {settings.provider !== 'ollama' && (
+            {settings.provider === 'chatgpt' && (
+              <div className="chatgpt-settings">
+                <strong>Use your ChatGPT plan</strong>
+                <p className="muted">Complete eligible AI requests in this app with usage included in your ChatGPT plan or credits balance.</p>
+                {chatgptStatus.signedIn ? (
+                  <div className="card">
+                    <div><strong>{chatgptStatus.accountLabel || 'ChatGPT 계정'}</strong></div>
+                    <div className="muted">{chatgptStatus.email ?? chatgptStatus.name ?? 'Connected'}</div>
+                    <div className={chatgptStatus.planUsageEnabled ? 'ok-text' : 'muted'}>
+                      {chatgptStatus.planUsageEnabled ? 'ChatGPT plan usage is enabled.' : 'ChatGPT 플랜 사용 권한이 없습니다. API 키 제공자를 쓰거나 다시 로그인해 권한을 허용해 주세요.'}
+                    </div>
+                    <div className="row">
+                      <button type="button" onClick={() => void window.hanEditor.chatgptOpenUsage()}>Manage usage</button>
+                      {!chatgptStatus.planUsageEnabled && (
+                        <button type="button" disabled={chatgptBusy} onClick={() => void signInChatGpt({ enablePlanUsage: true })}>Continue with ChatGPT</button>
+                      )}
+                      <button type="button" disabled={chatgptBusy} onClick={() => void signOutChatGpt()}>로그아웃</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="chatgpt-continue"
+                      data-oai-siwc-button=""
+                      disabled={chatgptBusy || !chatgptStatus.encryptionAvailable}
+                      onClick={() => void signInChatGpt()}
+                    >
+                      Continue with ChatGPT
+                    </button>
+                    {chatgptBusy && <button type="button" onClick={() => void window.hanEditor.chatgptCancelSignIn()}>취소</button>}
+                  </div>
+                )}
+                {!chatgptStatus.encryptionAvailable && (
+                  <span className="muted">OS 보안 저장소(safeStorage)를 사용할 수 없어 ChatGPT 토큰을 저장하지 않습니다.</span>
+                )}
+                {chatgptStatus.accounts.filter((account) => !account.signedIn).map((account) => (
+                  <div key={account.clientId} className="row">
+                    <span>{account.label}</span>
+                    <button type="button" disabled={chatgptBusy} onClick={() => void signInChatGpt({ clientId: account.clientId })}>다시 로그인</button>
+                  </div>
+                ))}
+                {chatgptStatus.signedIn && (
+                  <button type="button" disabled={chatgptBusy} onClick={() => void signInChatGpt({ newProfile: true })}>다른 ChatGPT 계정 추가</button>
+                )}
+              </div>
+            )}
+            {settings.provider !== 'ollama' && settings.provider !== 'chatgpt' && (
               <label className="field">API 키
                 <input
                   type="password"
@@ -733,6 +841,34 @@ export default function App() {
                 setSettingsOpen(false)
               }}>저장</button>
               <button onClick={() => setSettingsOpen(false)}>닫기</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {chatgptWelcomeOpen && (
+        <div className="modal-backdrop">
+          <div className="modal">
+            <h3>You're using your ChatGPT plan</h3>
+            <p>Eligible usage in this app uses your ChatGPT plan. Manage usage in your ChatGPT settings.</p>
+            <div className="row">
+              <button type="button" onClick={() => void window.hanEditor.chatgptOpenUsage()}>Manage usage</button>
+              <button type="button" onClick={async () => {
+                const status = await window.hanEditor.chatgptWelcomeSeen()
+                setChatgptStatus(status)
+                setChatgptWelcomeOpen(false)
+              }}>Got it</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {chatgptLimitOpen && (
+        <div className="modal-backdrop">
+          <div className="modal">
+            <h3>Usage limit reached</h3>
+            <p>Review your plan or this app's limit in ChatGPT settings.</p>
+            <div className="row">
+              <button type="button" onClick={() => void window.hanEditor.chatgptOpenUsage()}>Manage usage</button>
+              <button type="button" onClick={() => setChatgptLimitOpen(false)}>닫기</button>
             </div>
           </div>
         </div>

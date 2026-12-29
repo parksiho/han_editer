@@ -72,3 +72,10 @@ textarea.composer { width: 100%; min-height: 84px; resize: vertical; padding: 8p
 .diff-add { background: rgba(46, 160, 67, 0.18); }
 label.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .ok-text { color: var(--ok); font-size: 13px; }
+.chatgpt-settings { display: flex; flex-direction: column; gap: 8px; }
+.chatgpt-continue { background: #111; color: #fff; border: 0; border-radius: 8px; padding: 8px 12px; }
+.chatgpt-plan-row {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  background: #eef4ff; color: #17324d; border-radius: 8px; padding: 6px 10px; font-size: 13px;
+}
+.chatgpt-plan-row button { border: 0; background: transparent; color: #1f4e79; font-weight: 700; }

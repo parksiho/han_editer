@@ -3,6 +3,10 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_AI_SETTINGS, HWP_VIEW_ONLY_NOTICE, SCREEN_PERMISSION_GUIDE, type AiSettings, type CapturePermissionStatus, type PatchOp } from '../shared/types'
+import { ChatGptCredentialStore, type SecretBox, type TextFileStore } from '../shared/ai/chatgpt-store'
+import { ChatGptSession } from '../shared/ai/chatgpt-session'
+import { CHATGPT_USAGE_SETTINGS_URL } from '../shared/ai/chatgpt-constants'
+import { redactUnknown } from '../shared/ai/chatgpt-redact'
 import { loadHwpxPackage, saveHwpxPackage } from '../shared/hwpx/package'
 import { indexHwpxPackage } from '../shared/hwpx/indexer'
 import { PatchHistory } from '../shared/hwpx/transaction'
@@ -40,6 +44,51 @@ function settingsPath(): string {
 
 function keysPath(): string {
   return userDataPath('keys.bin.json')
+}
+
+function chatgptStorePath(): string {
+  return userDataPath('chatgpt-auth.json')
+}
+
+const textFiles: TextFileStore = {
+  read(path) {
+    if (!existsSync(path)) return null
+    return readFileSync(path, 'utf8')
+  },
+  write(path, contents) {
+    mkdirSync(app.getPath('userData'), { recursive: true })
+    writeFileSync(path, contents, { encoding: 'utf8', mode: 0o600 })
+  }
+}
+
+const secretBox: SecretBox = {
+  isAvailable: () => safeStorage.isEncryptionAvailable(),
+  encrypt(plain) {
+    if (!safeStorage.isEncryptionAvailable()) {
+      throw new Error('이 환경에서는 OS 보안 저장소(safeStorage)를 사용할 수 없어 ChatGPT 토큰을 저장하지 않습니다.')
+    }
+    return safeStorage.encryptString(plain).toString('base64')
+  },
+  decrypt(cipher) {
+    return safeStorage.decryptString(Buffer.from(cipher, 'base64'))
+  }
+}
+
+let chatgptSession: ChatGptSession | null = null
+
+function chatgpt(): ChatGptSession {
+  if (!chatgptSession) {
+    chatgptSession = new ChatGptSession({
+      store: new ChatGptCredentialStore(chatgptStorePath(), textFiles, secretBox),
+      openExternal: (url) => shell.openExternal(url)
+    })
+  }
+  return chatgptSession
+}
+
+async function chatgptAccessTokenFor(settings: AiSettings): Promise<string | undefined> {
+  if (settings.provider !== 'chatgpt') return undefined
+  return chatgpt().getAccessToken()
 }
 
 function hub(): ProjectHub {
@@ -215,6 +264,7 @@ app.on('window-all-closed', () => {
 
 function abortActiveAiRequests(): void {
   abortAllInFlight()
+  chatgptSession?.cancelSignIn()
   activeChat = null
 }
 
@@ -330,7 +380,8 @@ ipcMain.handle('document:previewOps', async (_e, ops: PatchOp[]) => {
 ipcMain.handle('settings:get', async () => ({
   settings: loadSettings(),
   keysPresent: Object.fromEntries(Object.entries(loadKeys()).map(([k, v]) => [k, Boolean(v)])),
-  encryptionAvailable: safeStorage.isEncryptionAvailable()
+  encryptionAvailable: safeStorage.isEncryptionAvailable(),
+  chatgpt: chatgpt().getPublicStatus()
 }))
 
 ipcMain.handle('settings:save', async (_e, payload: { settings: AiSettings; keys?: Record<string, string> }) => {
@@ -357,7 +408,9 @@ ipcMain.handle('ai:testConnection', async (_e, payload: { settings: AiSettings; 
   const controller = new AbortController()
   registerInFlight('ai:testConnection', controller)
   try {
-    return await testProviderConnection(payload.settings, mergeKeys(payload.keys), controller.signal)
+    return await testProviderConnection(payload.settings, mergeKeys(payload.keys), controller.signal, await chatgptAccessTokenFor(payload.settings))
+  } catch (error) {
+    return { ok: false, message: redactUnknown(error) }
   } finally {
     unregisterInFlight('ai:testConnection', controller)
   }
@@ -367,10 +420,49 @@ ipcMain.handle('ai:listModels', async (_e, payload: { settings: AiSettings; keys
   const controller = new AbortController()
   registerInFlight('ai:listModels', controller)
   try {
-    return await listProviderModels(payload.settings, mergeKeys(payload.keys), controller.signal)
+    return await listProviderModels(payload.settings, mergeKeys(payload.keys), controller.signal, await chatgptAccessTokenFor(payload.settings))
+  } catch (error) {
+    return { ok: false, models: [], error: redactUnknown(error) }
   } finally {
     unregisterInFlight('ai:listModels', controller)
   }
+})
+
+ipcMain.handle('chatgpt:status', async () => chatgpt().getPublicStatus())
+
+ipcMain.handle('chatgpt:signIn', async (_e, payload?: { clientId?: string; newProfile?: boolean; enablePlanUsage?: boolean }) => {
+  const controller = new AbortController()
+  registerInFlight('chatgpt:signIn', controller)
+  try {
+    return { ok: true, status: await chatgpt().signIn({ ...payload, signal: controller.signal }) }
+  } catch (error) {
+    return { ok: false, error: redactUnknown(error), status: chatgpt().getPublicStatus() }
+  } finally {
+    unregisterInFlight('chatgpt:signIn', controller)
+  }
+})
+
+ipcMain.handle('chatgpt:cancelSignIn', async () => {
+  chatgpt().cancelSignIn()
+  return chatgpt().getPublicStatus()
+})
+
+ipcMain.handle('chatgpt:signOut', async () => {
+  abortActiveAiRequests()
+  const result = await chatgpt().signOut()
+  return {
+    ok: true,
+    status: result.status,
+    revocationConfirmed: result.revocationConfirmed,
+    message: result.message
+  }
+})
+
+ipcMain.handle('chatgpt:welcomeSeen', async () => chatgpt().markWelcomeSeen())
+
+ipcMain.handle('chatgpt:openUsage', async () => {
+  await shell.openExternal(CHATGPT_USAGE_SETTINGS_URL)
+  return true
 })
 
 ipcMain.handle('ai:cancel', async () => {
@@ -458,6 +550,15 @@ ipcMain.handle('projects:structured', async (_e, projectId: string) => hub().ena
 ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; projectId?: string; presetId?: string; migratePrior?: boolean }) => {
   const settings = loadSettings()
   const keys = loadKeys()
+  let chatgptAccessToken: string | undefined
+  try {
+    chatgptAccessToken = await chatgptAccessTokenFor(settings)
+  } catch (error) {
+    if (!event.sender.isDestroyed()) {
+      event.sender.send('ai:chunk', { type: 'error', error: redactUnknown(error) })
+    }
+    return true
+  }
   let messages = [...payload.messages]
   const preset = payload.presetId ? promptStore().get(payload.presetId) : undefined
   if (history) {
@@ -480,7 +581,7 @@ ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; proj
   activeChat = controller
   registerInFlight('ai:chat', controller)
   try {
-    for await (const chunk of streamChat(settings, keys, messages, { signal: controller.signal })) {
+    for await (const chunk of streamChat(settings, keys, messages, { signal: controller.signal, chatgptAccessToken })) {
       if (sender.isDestroyed()) break
       sender.send('ai:chunk', chunk)
     }

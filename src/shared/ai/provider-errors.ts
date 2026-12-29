@@ -17,6 +17,12 @@ export class ProviderHttpError extends Error {
 }
 
 export function koreanHttpError(status: number, provider: AiProviderId): string {
+  if (provider === 'chatgpt') {
+    if (status === 401) return 'ChatGPT 인증 또는 플랜 사용 권한이 확인되지 않았습니다. 계정과 허용된 권한을 확인해 주세요.'
+    if (status === 403) return '정책 또는 권한 확인으로 ChatGPT 요청이 거부되었습니다.'
+    if (status === 429) return 'ChatGPT 사용량 한도에 도달했습니다. ChatGPT 설정 → Usage에서 한도를 확인해 주세요.'
+    if (status === 503) return 'ChatGPT 직접 연결을 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도해 주세요.'
+  }
   if (status === 401) return 'API 키가 올바르지 않거나 인증에 실패했습니다 (401). 키를 다시 확인해 주세요.'
   if (status === 403) return '이 API 키로는 해당 모델이나 엔드포인트에 접근할 권한이 없습니다 (403).'
   if (status === 404) return '모델 또는 엔드포인트를 찾을 수 없습니다 (404). 주소와 모델 이름을 확인해 주세요.'
@@ -47,7 +53,7 @@ export function toKoreanProviderError(
   if (options?.cancelled) return '요청이 취소되었습니다.'
   if (error instanceof ProviderHttpError) return error.message
   if (error instanceof OllamaUrlError || error instanceof HttpUrlError || error instanceof RedirectBlockedError) return error.message
-  if (error instanceof Error && /API 키/.test(error.message)) return error.message
+  if (error instanceof Error && /API 키|ChatGPT/.test(error.message)) return error.message
 
   const code = errorCode(error)
   const text = errorText(error).toLowerCase()
