@@ -33,6 +33,7 @@ export const FORM_SLOT_PROMPT_LIMIT = 80
 export const BODY_PARAGRAPH_PROMPT_LIMIT = 40
 export const PROMPT_VALUE_CLIP = 160
 export const HEADER_CONTEXT_CLIP = 120
+export const HEADER_BUDGET_RATIO = 0.18
 export const SYSTEM_PROMPT_TOKEN_CAP = 12000
 export const OLLAMA_INPUT_AFTER_TOOLS_TOKENS = 17400
 export const OLLAMA_DIALOGUE_RESERVE_TOKENS = 4000
@@ -229,14 +230,18 @@ export function buildSystemPromptBundle(
       index
     })
   })
-  const headerLines: string[] = []
+  const headerBudget = Math.max(0, Math.floor((tokenBudget - used) * HEADER_BUDGET_RATIO))
+  const keptHeaders: Array<{ line: string; score: number; index: number }> = []
+  let headerUsed = 0
   for (const header of [...headerCandidates].sort((a, b) => b.score - a.score || a.index - b.index)) {
     const cost = estimatePromptTokens(header.line) + 1
-    if (used + cost > tokenBudget) continue
-    headerLines.push(header.line)
-    used += cost
+    if (headerUsed + cost > headerBudget) continue
+    keptHeaders.push(header)
+    headerUsed += cost
   }
-  headerLines.sort((a, b) => a.localeCompare(b))
+  keptHeaders.sort((a, b) => a.index - b.index)
+  const headerLines = keptHeaders.map((item) => item.line)
+  used += headerUsed
 
   const base = [
     instructionText,
@@ -248,8 +253,8 @@ export function buildSystemPromptBundle(
     '(문단 없음)'
   ].join('\n')
   used = Math.max(used, estimatePromptTokens(base))
-  const keptSlots: Array<{ index: number; line: string; nodeId: string; truncated: boolean }> = []
-  const keptParagraphs: Array<{ index: number; line: string; nodeId: string; truncated: boolean }> = []
+  const keptSlots: Array<{ index: number; line: string; nodeId: string; truncated: boolean; score: number }> = []
+  const keptParagraphs: Array<{ index: number; line: string; nodeId: string; truncated: boolean; score: number }> = []
   const ranked = [...candidates].sort((a, b) => b.score - a.score || a.index - b.index)
 
   for (const candidate of ranked) {
@@ -266,7 +271,7 @@ export function buildSystemPromptBundle(
       continue
     }
     used += estimatePromptTokens(line) + 1
-    const kept = { index: candidate.index, line, nodeId: candidate.nodeId, truncated }
+    const kept = { index: candidate.index, line, nodeId: candidate.nodeId, truncated, score: candidate.score }
     if (candidate.kind === 'slot') keptSlots.push(kept)
     else keptParagraphs.push(kept)
   }
@@ -285,16 +290,34 @@ export function buildSystemPromptBundle(
     ].join('\n')
 
   let text = assemble(
-    headerLines,
+    keptHeaders.map((item) => item.line),
     keptSlots.map((item) => item.line),
     keptParagraphs.map((item) => item.line)
   )
-  while (estimatePromptTokens(text) > tokenBudget && (keptParagraphs.length || keptSlots.length || headerLines.length)) {
-    if (keptParagraphs.length) keptParagraphs.pop()
-    else if (keptSlots.length) keptSlots.pop()
-    else headerLines.pop()
+  while (estimatePromptTokens(text) > tokenBudget && (keptParagraphs.length || keptSlots.length || keptHeaders.length)) {
+    const dropParagraph = [...keptParagraphs].sort((a, b) => a.score - b.score || b.index - a.index)[0]
+    const dropSlot = [...keptSlots].sort((a, b) => a.score - b.score || b.index - a.index)[0]
+    const dropHeader = [...keptHeaders].sort((a, b) => a.score - b.score || b.index - a.index)[0]
+    const candidatesToDrop = [
+      dropParagraph ? { kind: 'paragraph' as const, score: dropParagraph.score, index: dropParagraph.index } : null,
+      dropSlot ? { kind: 'slot' as const, score: dropSlot.score, index: dropSlot.index } : null,
+      dropHeader ? { kind: 'header' as const, score: dropHeader.score, index: dropHeader.index } : null
+    ].filter((item): item is { kind: 'paragraph' | 'slot' | 'header'; score: number; index: number } => Boolean(item))
+    candidatesToDrop.sort((a, b) => a.score - b.score || b.index - a.index)
+    const drop = candidatesToDrop[0]
+    if (!drop) break
+    if (drop.kind === 'paragraph') {
+      const at = keptParagraphs.findIndex((item) => item.index === drop.index)
+      if (at >= 0) keptParagraphs.splice(at, 1)
+    } else if (drop.kind === 'slot') {
+      const at = keptSlots.findIndex((item) => item.index === drop.index)
+      if (at >= 0) keptSlots.splice(at, 1)
+    } else {
+      const at = keptHeaders.findIndex((item) => item.index === drop.index)
+      if (at >= 0) keptHeaders.splice(at, 1)
+    }
     text = assemble(
-      headerLines,
+      keptHeaders.map((item) => item.line),
       keptSlots.map((item) => item.line),
       keptParagraphs.map((item) => item.line)
     )

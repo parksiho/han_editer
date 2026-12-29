@@ -13,8 +13,10 @@ import {
 import { estimateOllamaTokens } from '../src/shared/ai/ollama'
 import {
   filterProposalOps,
+  nextProposalNoticeState,
   noticeAfterProposalFilter,
-  NO_DOCUMENT_CHANGES_NOTICE
+  NO_DOCUMENT_CHANGES_NOTICE,
+  TRUNCATED_OVERWRITE_NOTICE
 } from '../src/shared/ai/proposal-filter'
 import { localProposalPreview } from '../src/shared/diff/text-diff'
 import {
@@ -270,9 +272,95 @@ describe('PR16 review fixes', () => {
     )
     expect(estimateOllamaTokens(bundle.text)).toBeLessThanOrEqual(1200)
     expect(bundle.text.split('headers=').length - 1).toBeLessThan(slots.length)
+    expect(bundle.text).toContain('label="항목3"')
     expect(systemPromptTokenBudget('ollama')).toBeLessThanOrEqual(
       OLLAMA_INPUT_AFTER_TOOLS_TOKENS - OLLAMA_DIALOGUE_RESERVE_TOKENS
     )
     expect(OLLAMA_DIALOGUE_RESERVE_TOKENS).toBeGreaterThan(0)
+  })
+
+  it('keeps the overwrite notice across a second filter pass and leaves unrelated notices', () => {
+    const first = nextProposalNoticeState({
+      currentNotice: '',
+      overwriteNoticeSeen: false,
+      keptCount: 1,
+      droppedOverwrite: 1
+    })
+    expect(first.notice).toBe(TRUNCATED_OVERWRITE_NOTICE)
+    expect(first.overwriteNoticeSeen).toBe(true)
+
+    const second = nextProposalNoticeState({
+      currentNotice: first.notice,
+      overwriteNoticeSeen: first.overwriteNoticeSeen,
+      keptCount: 1,
+      droppedOverwrite: 0
+    })
+    expect(second.notice).toBe(TRUNCATED_OVERWRITE_NOTICE)
+    expect(second.overwriteNoticeSeen).toBe(true)
+
+    const streamed = nextProposalNoticeState({
+      currentNotice: second.notice,
+      overwriteNoticeSeen: second.overwriteNoticeSeen,
+      keptCount: 2,
+      droppedOverwrite: 0
+    })
+    expect(streamed.notice).toBe(TRUNCATED_OVERWRITE_NOTICE)
+
+    const unrelated = nextProposalNoticeState({
+      currentNotice: '참고 자료가 길어 일부를 줄였습니다.',
+      overwriteNoticeSeen: false,
+      keptCount: 1,
+      droppedOverwrite: 0
+    })
+    expect(unrelated.notice).toBe('참고 자료가 길어 일부를 줄였습니다.')
+
+    const cleared = nextProposalNoticeState({
+      currentNotice: NO_DOCUMENT_CHANGES_NOTICE,
+      overwriteNoticeSeen: false,
+      keptCount: 1,
+      droppedOverwrite: 0
+    })
+    expect(cleared.notice).toBe('')
+  })
+
+  it('drops lower-relevance prompt items before later relevant ones when over budget', async () => {
+    const { index } = await loadFixture()
+    const slots: FormSlot[] = [
+      {
+        slotId: 'slot-low',
+        labelNodeId: 'sec0:tblord:0:r1c0',
+        targetNodeId: 'sec0:tblord:0:r1c1',
+        labelText: '보조칸',
+        currentText: '가'.repeat(80),
+        headerContext: ['보조'],
+        rowAddr: 1,
+        colAddr: 1
+      },
+      {
+        slotId: 'slot-high',
+        labelNodeId: 'sec0:tblord:1:r1c0',
+        targetNodeId: 'sec0:tblord:1:r1c1',
+        labelText: '핵심칸',
+        currentText: '나'.repeat(80),
+        headerContext: ['핵심'],
+        rowAddr: 1,
+        colAddr: 1
+      }
+    ]
+    const tight = buildSystemPromptBundle(
+      { ...index, formSlots: slots, paragraphs: [] },
+      slots,
+      { question: '핵심칸을 채워 주세요.', tokenBudget: 1020 }
+    )
+    const roomy = buildSystemPromptBundle(
+      { ...index, formSlots: slots, paragraphs: [] },
+      slots,
+      { question: '핵심칸을 채워 주세요.', tokenBudget: 12000 }
+    )
+    expect(roomy.text).toContain('label="보조칸"')
+    expect(roomy.text).toContain('label="핵심칸"')
+    expect(estimateOllamaTokens(tight.text)).toBeLessThanOrEqual(1020)
+    expect(tight.text).toContain('label="핵심칸"')
+    expect(tight.text).not.toContain('label="보조칸"')
   })
 })
