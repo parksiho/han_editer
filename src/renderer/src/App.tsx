@@ -126,6 +126,7 @@ export default function App() {
   const [templateBody, setTemplateBody] = useState('')
   const [editingTemplateId, setEditingTemplateId] = useState('')
   const [chatError, setChatError] = useState('')
+  const [chatNotice, setChatNotice] = useState('')
   const [canRetry, setCanRetry] = useState(false)
   const streamedOpsRef = useRef<PatchOp[]>([])
   const streamGenRef = useRef(0)
@@ -217,6 +218,10 @@ export default function App() {
     const off = window.hanEditor.onAiChunk((chunk) => {
       if (!acceptChunksRef.current) return
       const c = chunk as { type: string; text?: string; error?: string; toolName?: string; toolArgs?: Record<string, unknown> }
+      if (c.type === 'notice' && c.text) {
+        setChatNotice(c.text)
+        setStatus(c.text)
+      }
       if (c.type === 'text' && c.text) {
         setChat((prev) => {
           const next = [...prev]
@@ -491,6 +496,7 @@ export default function App() {
     streamBaseRevisionRef.current = docRevisionRef.current
     acceptChunksRef.current = true
     setChatError('')
+    setChatNotice('')
     setCanRetry(false)
     setChat(turn.screenChat)
     setStreaming(true)
@@ -1074,6 +1080,7 @@ export default function App() {
                   }}
                   placeholder="예: 참고 자료를 바탕으로 과제명과 수행기관 칸을 채워 주세요."
                 />
+                {chatNotice && <div className="muted">{chatNotice}</div>}
                 {chatError && <div className="error-banner"><span>{chatError}</span></div>}
                 <div className="row">
                   <button onClick={() => void sendChat()} disabled={streaming}>보내기</button>

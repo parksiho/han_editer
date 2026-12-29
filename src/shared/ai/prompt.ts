@@ -24,7 +24,26 @@ export const MIGRATE_PRIOR_DELIVERABLE_PRESET = [
 export interface BuildPromptOptions {
   extraPreset?: string
   migratePrior?: boolean
+  textPatchFallback?: boolean
 }
+
+export const PATCH_JSON_FALLBACK_GUIDE = [
+  '도구 호출을 쓸 수 없으면 아래 JSON 배열만 사용하십시오. 각 항목의 키 이름은 반드시 type 과 아래 필드명을 그대로 쓰십시오. tool, text, value 같은 다른 키는 사용하지 마십시오.',
+  '예시: [{"type":"fill_table_cell","nodeId":"sec0:pord:1","newText":"샘플값"},{"type":"update_paragraph","nodeId":"sec0:pord:2","newText":"수정 문단"},{"type":"replace_text","nodeId":"sec0:pord:3","oldText":"이전","newText":"이후"}]',
+  '- replace_text: type, nodeId, oldText, newText',
+  '- update_paragraph: type, nodeId, newText',
+  '- fill_table_cell: type, newText, 그리고 nodeId 또는 label',
+  '- insert_paragraph: type, afterNodeId, text',
+  '- delete_paragraph: type, nodeId',
+  '- insert_image: type, targetNodeId, imageDataBase64, mimeType',
+  '- append_table_row: type, tableId, cells',
+  '- drop_guides: type, nodeIds 또는 mode',
+  '- set_text_style: type, nodeId, 그리고 fontName/fontSizePt/bold/italic/underline/textColor 중 필요한 필드',
+  '- create_table: type, rows, cols, 그리고 targetNodeId 또는 anchorNodeId',
+  '- set_page_number: type, enabled, pos, formatType',
+  '- set_alignment: type, nodeId, alignment',
+  '- set_page_margins: type, topMm, bottomMm, leftMm, rightMm'
+].join('\n')
 
 export function buildSystemPrompt(
   index: DocumentIndex | null,
@@ -55,6 +74,7 @@ export function buildSystemPrompt(
     options.migratePrior ? MIGRATE_PRIOR_DELIVERABLE_PRESET : '',
     options.extraPreset?.trim() ?? '',
     '응답은 설명 후 JSON 도구 호출 목록을 포함하십시오.',
+    options.textPatchFallback ? PATCH_JSON_FALLBACK_GUIDE : '',
     '사용 가능한 서식 슬롯:',
     slotLines || '(슬롯 없음)'
   ]
