@@ -5,6 +5,12 @@ import { DiffNavigator, highlightColor } from '../../shared/diff/navigator'
 import { locateChangeRects, pageForChange, type PageLayoutSnapshot } from '../../shared/hwpx/change-layout'
 import { allSelected, diffText, filterSelectedOps, localProposalPreview } from '../../shared/diff/text-diff'
 import { extractPatchOpsFromText } from '../../shared/ai/providers'
+import { buildSystemPromptBundle, systemPromptTokenBudget } from '../../shared/ai/prompt'
+import {
+  filterProposalOps,
+  NO_DOCUMENT_CHANGES_NOTICE,
+  TRUNCATED_OVERWRITE_NOTICE
+} from '../../shared/ai/proposal-filter'
 import { isAllowedOllamaBaseUrl } from '../../shared/ai/ollama-url'
 import { normalizeOllamaInputLimit, OLLAMA_INPUT_LIMIT_OPTIONS } from '../../shared/ai/settings'
 import { isAllowedHttpBaseUrl } from '../../shared/ai/http-url'
@@ -216,14 +222,38 @@ export default function App() {
     if (doc?.kind !== 'hwpx') return
     let cancelled = false
     void window.hanEditor.previewOps(proposal.ops).then((previews) => {
-      if (!cancelled) setProposalPreviews(previews as PatchPreview[])
+      if (cancelled) return
+      const question = lastRequestRef.current?.userText ?? ''
+      const truncatedNodeIds = index
+        ? buildSystemPromptBundle(index, index.formSlots, {
+            question,
+            tokenBudget: systemPromptTokenBudget(settings.provider)
+          }).truncatedNodeIds
+        : []
+      const filtered = filterProposalOps(proposal.ops, previews as PatchPreview[], truncatedNodeIds, index)
+      if (filtered.ops.length === 0) {
+        setProposal(null)
+        setProposalSelected([])
+        setProposalPreviews([])
+        setStatus(NO_DOCUMENT_CHANGES_NOTICE)
+        setChatNotice(filtered.droppedOverwrite ? TRUNCATED_OVERWRITE_NOTICE : NO_DOCUMENT_CHANGES_NOTICE)
+        return
+      }
+      if (filtered.ops.length !== proposal.ops.length) {
+        setProposal({ ...proposal, ops: filtered.ops })
+        setProposalSelected(allSelected(filtered.ops.length))
+        setProposalPreviews(filtered.previews)
+        if (filtered.droppedOverwrite) setChatNotice(TRUNCATED_OVERWRITE_NOTICE)
+        return
+      }
+      setProposalPreviews(previews as PatchPreview[])
     }).catch(() => {
       if (!cancelled) setProposalPreviews(fallback)
     })
     return () => {
       cancelled = true
     }
-  }, [proposal, doc])
+  }, [proposal, doc, index, settings.provider])
 
   useEffect(() => {
     const off = window.hanEditor.onAiChunk((chunk) => {
@@ -587,8 +617,22 @@ export default function App() {
       showError(new Error('적용할 제안 항목을 하나 이상 선택하십시오.'), '선택 항목 없음')
       return
     }
+    const selectedPreviews = filterSelectedOps(proposalPreviews, proposalSelected)
+    const truncatedNodeIds = index
+      ? buildSystemPromptBundle(index, index.formSlots, {
+          question: lastRequestRef.current?.userText ?? '',
+          tokenBudget: systemPromptTokenBudget(settings.provider)
+        }).truncatedNodeIds
+      : []
+    const safe = filterProposalOps(selectedOps, selectedPreviews, truncatedNodeIds, index)
+    if (safe.ops.length === 0) {
+      setProposal(null)
+      setStatus(NO_DOCUMENT_CHANGES_NOTICE)
+      setChatNotice(safe.droppedOverwrite ? TRUNCATED_OVERWRITE_NOTICE : NO_DOCUMENT_CHANGES_NOTICE)
+      return
+    }
     try {
-      const res = await window.hanEditor.applyOps(selectedOps)
+      const res = await window.hanEditor.applyOps(safe.ops)
       indexRef.current = res.index
       setIndex(res.index)
       setUndoCount(res.undoCount)

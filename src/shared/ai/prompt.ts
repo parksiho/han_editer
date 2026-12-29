@@ -26,16 +26,35 @@ export interface BuildPromptOptions {
   migratePrior?: boolean
   textPatchFallback?: boolean
   question?: string
+  tokenBudget?: number
 }
 
 export const FORM_SLOT_PROMPT_LIMIT = 80
 export const BODY_PARAGRAPH_PROMPT_LIMIT = 40
-const PROMPT_VALUE_CLIP = 160
+export const PROMPT_VALUE_CLIP = 160
+export const HEADER_CONTEXT_CLIP = 120
+export const SYSTEM_PROMPT_TOKEN_CAP = 12000
+export const OLLAMA_SYSTEM_PROMPT_TOKEN_CAP = 8000
+export const OLLAMA_DIALOGUE_RESERVE_TOKENS = 4000
 
-function clipPromptValue(text: string, limit = PROMPT_VALUE_CLIP): string {
-  const compact = text.replace(/\s+/g, ' ').trim()
-  if (compact.length <= limit) return compact
-  return `${compact.slice(0, Math.max(0, limit - 1))}…`
+export interface PromptBuildResult {
+  text: string
+  truncatedNodeIds: string[]
+}
+
+export function systemPromptTokenBudget(provider: string): number {
+  return provider === 'ollama' ? OLLAMA_SYSTEM_PROMPT_TOKEN_CAP : SYSTEM_PROMPT_TOKEN_CAP
+}
+
+function clipPromptValue(text: string, limit = PROMPT_VALUE_CLIP): { text: string; truncated: boolean } {
+  if (text.length <= limit) return { text, truncated: false }
+  return { text: `${text.slice(0, Math.max(0, limit - 1))}…`, truncated: true }
+}
+
+function clipHeaderContext(headers: string[]): string {
+  const joined = headers.join(' / ')
+  if (joined.length <= HEADER_CONTEXT_CLIP) return joined
+  return `${joined.slice(0, Math.max(0, HEADER_CONTEXT_CLIP - 1))}…`
 }
 
 function questionTokens(question: string): string[] {
@@ -109,22 +128,7 @@ export const PATCH_JSON_FALLBACK_GUIDE = [
   '- set_page_margins: type, topMm, bottomMm, leftMm, rightMm'
 ].join('\n')
 
-export function buildSystemPrompt(
-  index: DocumentIndex | null,
-  slots: FormSlot[] = index?.formSlots ?? [],
-  options: BuildPromptOptions = {}
-): string {
-  const selectedSlots = selectPromptSlots(slots, options.question ?? '')
-  const slotLines = selectedSlots
-    .map(
-      (s) =>
-        `- slot ${s.slotId} | label="${s.labelText}" | target=${s.targetNodeId} | current="${clipPromptValue(s.currentText)}" | headers=${s.headerContext.join(' / ')}`
-    )
-    .join('\n')
-  const paragraphLines = selectPromptParagraphs(index?.paragraphs ?? [], options.question ?? '')
-    .map((paragraph) => `- paragraph ${paragraph.nodeId} | current="${clipPromptValue(paragraph.text)}"`)
-    .join('\n')
-
+function promptInstructionLines(options: BuildPromptOptions): string[] {
   return [
     '당신은 한글 HWPX 공공 산출 서식을 원본 레이아웃과 스타일을 유지한 채 채우는 보조 편집기입니다.',
     '표 셀 주소(hp:cellAddr), 병합(hp:cellSpan), 크기(hp:cellSz), 테두리(borderFillIDRef), 머리말/꼬리말은 절대 바꾸지 마십시오.',
@@ -135,21 +139,159 @@ export function buildSystemPrompt(
     '이미지는 insert_image 로 삽입하십시오.',
     '페이지 번호는 set_page_number 로 추가·갱신·제거하고, 페이지 여백은 set_page_margins 로 mm 단위(0~100)로 조절하십시오.',
     '슬롯을 채울 때는 고유한 nodeId를 사용하십시오. 라벨이 없거나 여러 슬롯과 일치하면 추측하지 말고 오류로 보고하십시오.',
-    '이미 값이 있는 칸도 다시 고칠 수 있습니다. 칸은 fill_table_cell 로, 본문 문단은 update_paragraph 로 제안하십시오.',
+    '이미 값이 있는 칸도 다시 고칠 수 있습니다. current 값이 잘리지 않았으면 칸은 fill_table_cell, 본문 문단은 update_paragraph 로 제안하십시오.',
+    'truncated=true 인 대상은 현재 값의 일부만 전달된 것입니다. 이 대상은 replace_text 로만 부분 수정하고, fill_table_cell 이나 update_paragraph 로 전체를 덮어쓰지 마십시오.',
     ANTI_FABRICATION_RULE,
     PROMPT_INJECTION_DEFENSE_RULE,
     '확인되지 않은 값은 빈칸으로 두지 말고 `[확인 필요: ○○○]` 형식으로 남기십시오.',
     options.migratePrior ? MIGRATE_PRIOR_DELIVERABLE_PRESET : '',
     options.extraPreset?.trim() ?? '',
     '응답은 설명 후 JSON 도구 호출 목록을 포함하십시오.',
-    options.textPatchFallback ? PATCH_JSON_FALLBACK_GUIDE : '',
-    '사용 가능한 서식 슬롯:',
-    slotLines || '(슬롯 없음)',
-    '사용 가능한 본문 문단:',
-    paragraphLines || '(문단 없음)'
+    options.textPatchFallback ? PATCH_JSON_FALLBACK_GUIDE : ''
+  ].filter(Boolean)
+}
+
+function formatSlotLine(slot: FormSlot, current: string, truncated: boolean): string {
+  return `- slot ${slot.slotId} | label="${slot.labelText}" | target=${slot.targetNodeId} | current="${current}" | edit=${truncated ? 'replace_text' : 'full'}${truncated ? ' | truncated=true' : ''}`
+}
+
+function formatParagraphLine(nodeId: string, current: string, truncated: boolean): string {
+  return `- paragraph ${nodeId} | current="${current}" | edit=${truncated ? 'replace_text' : 'full'}${truncated ? ' | truncated=true' : ''}`
+}
+
+function tableIdFromSlot(slot: FormSlot): string {
+  return slot.targetNodeId.replace(/:r\d+c\d+$/, '')
+}
+
+export function buildSystemPromptBundle(
+  index: DocumentIndex | null,
+  slots: FormSlot[] = index?.formSlots ?? [],
+  options: BuildPromptOptions = {}
+): PromptBuildResult {
+  const question = options.question ?? ''
+  const tokenBudget = options.tokenBudget ?? SYSTEM_PROMPT_TOKEN_CAP
+  const selectedSlots = selectPromptSlots(slots, question)
+  const selectedParagraphs = selectPromptParagraphs(index?.paragraphs ?? [], question)
+  const tokens = questionTokens(question)
+
+  const headerLines: string[] = []
+  const seenTables = new Set<string>()
+  for (const slot of selectedSlots) {
+    const tableId = tableIdFromSlot(slot)
+    if (seenTables.has(tableId)) continue
+    seenTables.add(tableId)
+    const headers = clipHeaderContext(slot.headerContext)
+    if (headers) headerLines.push(`- table ${tableId} | headers=${headers}`)
+  }
+
+  type Candidate = {
+    kind: 'slot' | 'paragraph'
+    index: number
+    score: number
+    nodeId: string
+    fullLine: string
+    clippedLine: string
+    needsClip: boolean
+  }
+
+  const candidates: Candidate[] = [
+    ...selectedSlots.map((slot, index) => {
+      const clipped = clipPromptValue(slot.currentText)
+      return {
+        kind: 'slot' as const,
+        index,
+        score: scoreAgainstQuestion(`${slot.labelText} ${slot.currentText} ${slot.targetNodeId}`, tokens),
+        nodeId: slot.targetNodeId,
+        fullLine: formatSlotLine(slot, slot.currentText, false),
+        clippedLine: formatSlotLine(slot, clipped.text, true),
+        needsClip: clipped.truncated
+      }
+    }),
+    ...selectedParagraphs.map((paragraph, index) => {
+      const clipped = clipPromptValue(paragraph.text)
+      return {
+        kind: 'paragraph' as const,
+        index: selectedSlots.length + index,
+        score: scoreAgainstQuestion(`${paragraph.text} ${paragraph.nodeId}`, tokens),
+        nodeId: paragraph.nodeId,
+        fullLine: formatParagraphLine(paragraph.nodeId, paragraph.text, false),
+        clippedLine: formatParagraphLine(paragraph.nodeId, clipped.text, true),
+        needsClip: clipped.truncated
+      }
+    })
   ]
-    .filter(Boolean)
-    .join('\n')
+
+  const base = [
+    ...promptInstructionLines(options),
+    '표 머리글:',
+    headerLines.join('\n') || '(머리글 없음)',
+    '사용 가능한 서식 슬롯:',
+    '(슬롯 없음)',
+    '사용 가능한 본문 문단:',
+    '(문단 없음)'
+  ].join('\n')
+
+  let used = estimatePromptTokens(base)
+  const keptSlots: Array<{ index: number; line: string; nodeId: string; truncated: boolean }> = []
+  const keptParagraphs: Array<{ index: number; line: string; nodeId: string; truncated: boolean }> = []
+  const ranked = [...candidates].sort((a, b) => b.score - a.score || a.index - b.index)
+
+  for (const candidate of ranked) {
+    const fullCost = estimatePromptTokens(candidate.fullLine) + 1
+    const clippedCost = estimatePromptTokens(candidate.clippedLine) + 1
+    let line = ''
+    let truncated = false
+    if (used + fullCost <= tokenBudget) {
+      line = candidate.fullLine
+    } else if (used + clippedCost <= tokenBudget) {
+      line = candidate.clippedLine
+      truncated = true
+    } else {
+      continue
+    }
+    used += estimatePromptTokens(line) + 1
+    const kept = { index: candidate.index, line, nodeId: candidate.nodeId, truncated }
+    if (candidate.kind === 'slot') keptSlots.push(kept)
+    else keptParagraphs.push(kept)
+  }
+
+  keptSlots.sort((a, b) => a.index - b.index)
+  keptParagraphs.sort((a, b) => a.index - b.index)
+  const truncatedNodeIds = [...keptSlots, ...keptParagraphs].filter((item) => item.truncated).map((item) => item.nodeId)
+  const text = [
+    ...promptInstructionLines(options),
+    '표 머리글:',
+    headerLines.join('\n') || '(머리글 없음)',
+    '사용 가능한 서식 슬롯:',
+    keptSlots.map((item) => item.line).join('\n') || '(슬롯 없음)',
+    '사용 가능한 본문 문단:',
+    keptParagraphs.map((item) => item.line).join('\n') || '(문단 없음)'
+  ].join('\n')
+
+  return { text, truncatedNodeIds }
+}
+
+function estimatePromptTokens(text: string): number {
+  if (!text) return 0
+  let wide = 0
+  let lettersOrSpace = 0
+  let digitsOrSymbols = 0
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0
+    if (code > 0x7f) wide += 1
+    else if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) {
+      lettersOrSpace += 1
+    } else digitsOrSymbols += 1
+  }
+  return Math.max(1, Math.ceil((wide * 16 + lettersOrSpace * 7 + digitsOrSymbols * 20) / 20))
+}
+
+export function buildSystemPrompt(
+  index: DocumentIndex | null,
+  slots: FormSlot[] = index?.formSlots ?? [],
+  options: BuildPromptOptions = {}
+): string {
+  return buildSystemPromptBundle(index, slots, options).text
 }
 
 export function escapeReferenceBoundary(text: string): string {

@@ -22,7 +22,7 @@ import { readUploadedImage } from '../shared/refs/uploaded-image'
 import { assertExtractPathAllowed, assertSafeProjectId } from '../shared/refs/path-guard'
 import { listOllamaModels, streamChat, type ChatMessage, type ProviderKeys } from '../shared/ai/providers'
 import { listProviderModels, testProviderConnection } from '../shared/ai/connection'
-import { attachReferenceDataToUserMessages, buildSystemPrompt } from '../shared/ai/prompt'
+import { attachReferenceDataToUserMessages, buildSystemPrompt, systemPromptTokenBudget } from '../shared/ai/prompt'
 import { PromptTemplateStore } from '../shared/ai/prompt-templates'
 import { validateOllamaBaseUrl } from '../shared/ai/ollama-url'
 import { mergeAiSettings, normalizeAiSettings } from '../shared/ai/settings'
@@ -685,7 +685,8 @@ ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; proj
       content: buildSystemPrompt(history.index(), history.index().formSlots, {
         extraPreset: preset?.body,
         migratePrior: Boolean(payload.migratePrior),
-        question
+        question,
+        tokenBudget: systemPromptTokenBudget(settings.provider)
       })
     })
   }
