@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { AiSettings, ChatGptPublicStatus, DocumentChange, DocumentIndex, OpenDocumentResult, PatchOp, PatchPreview, ProjectMeta, PromptTemplate } from '../../shared/types'
+import type { AiSettings, ChatGptPublicStatus, DocumentChange, DocumentIndex, OpenDocumentResult, OpenRouterPublicStatus, PatchOp, PatchPreview, ProjectMeta, PromptTemplate } from '../../shared/types'
 import { BUILTIN_PROMPT_PRESET_IDS, DEFAULT_AI_SETTINGS } from '../../shared/types'
 import { DiffNavigator, findTextPage, highlightColor } from '../../shared/diff/navigator'
 import { allSelected, diffText, filterSelectedOps, localProposalPreview } from '../../shared/diff/text-diff'
 import { extractPatchOpsFromText } from '../../shared/ai/providers'
 import { isAllowedOllamaBaseUrl } from '../../shared/ai/ollama-url'
 import { isAllowedHttpBaseUrl } from '../../shared/ai/http-url'
+import { mergeOpenRouterLoginSettings } from '../../shared/ai/openrouter-settings'
 import { renderDocumentPages } from './rhwp-viewer'
 
 type ChatItem = { role: 'user' | 'assistant'; content: string }
@@ -23,6 +24,7 @@ function modelField(provider: AiSettings['provider']): keyof AiSettings {
   if (provider === 'ollama') return 'ollamaModel'
   if (provider === 'openai-compat') return 'customModel'
   if (provider === 'chatgpt') return 'chatgptModel'
+  if (provider === 'openrouter') return 'openrouterModel'
   return 'openaiModel'
 }
 
@@ -33,6 +35,11 @@ const EMPTY_CHATGPT_STATUS: ChatGptPublicStatus = {
   welcomeSeen: true,
   accountLabel: '',
   accounts: []
+}
+
+const EMPTY_OPENROUTER_STATUS: OpenRouterPublicStatus = {
+  connected: false,
+  encryptionAvailable: true
 }
 
 function b64ToBytes(b64: string): Uint8Array {
@@ -77,6 +84,8 @@ export default function App() {
   const [chatgptBusy, setChatgptBusy] = useState(false)
   const [chatgptWelcomeOpen, setChatgptWelcomeOpen] = useState(false)
   const [chatgptLimitOpen, setChatgptLimitOpen] = useState(false)
+  const [openrouterStatus, setOpenrouterStatus] = useState<OpenRouterPublicStatus>(EMPTY_OPENROUTER_STATUS)
+  const [openrouterBusy, setOpenrouterBusy] = useState(false)
   const [status, setStatus] = useState('문서를 열어 주세요.')
   const [errorBanner, setErrorBanner] = useState('')
   const [targetNodeId, setTargetNodeId] = useState('')
@@ -104,12 +113,13 @@ export default function App() {
   const currentSvg = svgs[page] ?? ''
 
   useEffect(() => {
-    window.hanEditor.getSettings().then((res: { settings: AiSettings; chatgpt?: ChatGptPublicStatus }) => {
+    window.hanEditor.getSettings().then((res: { settings: AiSettings; chatgpt?: ChatGptPublicStatus; openrouter?: OpenRouterPublicStatus }) => {
       setSettings(res.settings)
       if (res.chatgpt) {
         setChatgptStatus(res.chatgpt)
         if (res.chatgpt.signedIn && res.chatgpt.planUsageEnabled && !res.chatgpt.welcomeSeen) setChatgptWelcomeOpen(true)
       }
+      if (res.openrouter) setOpenrouterStatus(res.openrouter)
     })
     window.hanEditor.listProjects().then(setProjects)
     window.hanEditor.listPromptTemplates().then(setTemplates)
@@ -296,6 +306,50 @@ export default function App() {
       showError(error, 'ChatGPT 로그인에 실패했습니다.')
     } finally {
       setChatgptBusy(false)
+    }
+  }
+
+  async function signInOpenRouter() {
+    setOpenrouterBusy(true)
+    try {
+      const result = await window.hanEditor.openrouterSignIn()
+      setOpenrouterStatus(result.status)
+      if (result.ok && result.settings) {
+        setSettings((current) => mergeOpenRouterLoginSettings(current, result.settings))
+      }
+      if (!result.ok) {
+        showError(new Error(result.error ?? 'OpenRouter 로그인에 실패했습니다.'), 'OpenRouter 로그인 실패')
+        return
+      }
+      if (result.status.connected) {
+        const listed = await window.hanEditor.listModels({
+          settings: { ...settings, provider: 'openrouter', openrouterModel: result.settings?.openrouterModel ?? settings.openrouterModel },
+          keys
+        }) as { ok: boolean; models: string[]; error?: string }
+        if (!listed.ok) {
+          setModels([])
+          setModelListError(listed.error ?? '모델 목록을 가져오지 못했습니다. 모델 이름을 직접 입력해 주세요.')
+        } else {
+          setModels(listed.models)
+          setModelListError('')
+        }
+      }
+    } catch (error) {
+      showError(error, 'OpenRouter 로그인에 실패했습니다.')
+    } finally {
+      setOpenrouterBusy(false)
+    }
+  }
+
+  async function disconnectOpenRouter() {
+    setOpenrouterBusy(true)
+    try {
+      const result = await window.hanEditor.openrouterDisconnect()
+      setOpenrouterStatus(result.status)
+    } catch (error) {
+      showError(error, 'OpenRouter 연결 해제에 실패했습니다.')
+    } finally {
+      setOpenrouterBusy(false)
     }
   }
 
@@ -732,6 +786,7 @@ export default function App() {
                 <option value="ollama">Ollama</option>
                 <option value="openai-compat">OpenAI-compatible Custom Base URL</option>
                 <option value="chatgpt">ChatGPT 계정</option>
+                <option value="openrouter">OpenRouter</option>
               </select>
             </label>
             {settings.provider === 'chatgpt' && (
@@ -781,7 +836,37 @@ export default function App() {
                 )}
               </div>
             )}
-            {settings.provider !== 'ollama' && settings.provider !== 'chatgpt' && (
+            {settings.provider === 'openrouter' && (
+              <div className="openrouter-settings">
+                <strong>OpenRouter 계정</strong>
+                <p className="muted">시스템 브라우저에서 OpenRouter에 로그인하면 사용자 API 키가 이 앱의 OS 보안 저장소에만 저장됩니다.</p>
+                {openrouterStatus.connected ? (
+                  <div className="card">
+                    <div><strong>OpenRouter</strong></div>
+                    <div className="ok-text">연결됨</div>
+                    <div className="row">
+                      <button type="button" disabled={openrouterBusy} onClick={() => void disconnectOpenRouter()}>연결 해제</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="openrouter-login"
+                      disabled={openrouterBusy || !openrouterStatus.encryptionAvailable}
+                      onClick={() => void signInOpenRouter()}
+                    >
+                      OpenRouter 로그인
+                    </button>
+                    {openrouterBusy && <button type="button" onClick={() => void window.hanEditor.openrouterCancelSignIn()}>취소</button>}
+                  </div>
+                )}
+                {!openrouterStatus.encryptionAvailable && (
+                  <span className="muted">OS 보안 저장소(safeStorage)를 사용할 수 없어 OpenRouter 키를 저장하지 않습니다.</span>
+                )}
+              </div>
+            )}
+            {settings.provider !== 'ollama' && settings.provider !== 'chatgpt' && settings.provider !== 'openrouter' && (
               <label className="field">API 키
                 <input
                   type="password"

@@ -6,6 +6,7 @@ import { validateOllamaBaseUrl } from './ollama-url'
 import { ProviderHttpError, toKoreanProviderError } from './provider-errors'
 import { safeFetch } from './safe-fetch'
 import { streamChatGptResponses } from './chatgpt-responses'
+import { OPENROUTER_API_BASE, OPENROUTER_ORIGIN } from './openrouter-constants'
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant'
@@ -26,6 +27,7 @@ export interface ProviderKeys {
   xai?: string
   gemini?: string
   custom?: string
+  openrouter?: string
 }
 
 export interface StreamChatOptions {
@@ -150,6 +152,13 @@ export async function* streamChat(
     }
     if (settings.provider === 'chatgpt') {
       yield* streamChatGptResponses(options?.chatgptAccessToken ?? '', settings.chatgptModel, messages, timeout.signal, timeout.reset)
+      return
+    }
+    if (settings.provider === 'openrouter') {
+      if (new URL(OPENROUTER_API_BASE).origin !== OPENROUTER_ORIGIN) {
+        throw new Error('OpenRouter origin이 https://openrouter.ai 이 아닙니다.')
+      }
+      yield* streamOpenAiCompat(OPENROUTER_API_BASE, keys.openrouter ?? '', settings.openrouterModel, messages, timeout.signal, 'openrouter', true, timeout.reset)
       return
     }
     const key = settings.provider === 'xai' ? keys.xai : keys.openai

@@ -7,6 +7,10 @@ import { ChatGptCredentialStore, type SecretBox, type TextFileStore } from '../s
 import { ChatGptSession } from '../shared/ai/chatgpt-session'
 import { CHATGPT_USAGE_SETTINGS_URL } from '../shared/ai/chatgpt-constants'
 import { redactUnknown } from '../shared/ai/chatgpt-redact'
+import { OpenRouterSession, type OpenRouterKeyStore } from '../shared/ai/openrouter-session'
+import { assignDefaultOpenRouterModel, listOpenRouterModelInfos } from '../shared/ai/openrouter-models'
+import { OPENROUTER_KEY_STORE_ID } from '../shared/ai/openrouter-constants'
+import { redactOpenRouterUnknown } from '../shared/ai/openrouter-redact'
 import { loadHwpxPackage, saveHwpxPackage } from '../shared/hwpx/package'
 import { indexHwpxPackage } from '../shared/hwpx/indexer'
 import { PatchHistory } from '../shared/hwpx/transaction'
@@ -96,6 +100,7 @@ const secretBox: SecretBox = {
 }
 
 let chatgptSession: ChatGptSession | null = null
+let openrouterSession: OpenRouterSession | null = null
 
 function chatgpt(): ChatGptSession {
   if (!chatgptSession) {
@@ -105,6 +110,43 @@ function chatgpt(): ChatGptSession {
     })
   }
   return chatgptSession
+}
+
+const openrouterKeyStore: OpenRouterKeyStore = {
+  encryptionAvailable: () => safeStorage.isEncryptionAvailable(),
+  hasKey: () => Boolean(loadKeys()[OPENROUTER_KEY_STORE_ID]),
+  getKey: () => loadKeys()[OPENROUTER_KEY_STORE_ID] ?? '',
+  saveKey(key) {
+    if (!safeStorage.isEncryptionAvailable()) {
+      throw new Error('OS 보안 저장소(safeStorage)를 사용할 수 없어 OpenRouter 키를 저장하지 않습니다. 평문 저장은 허용되지 않습니다.')
+    }
+    saveKeys({ ...loadKeys(), [OPENROUTER_KEY_STORE_ID]: key })
+  },
+  clearKey() {
+    const keys = loadKeys()
+    delete keys[OPENROUTER_KEY_STORE_ID]
+    saveKeys(keys)
+  }
+}
+
+function openrouter(): OpenRouterSession {
+  if (!openrouterSession) {
+    openrouterSession = new OpenRouterSession({
+      store: openrouterKeyStore,
+      openExternal: (url) => shell.openExternal(url)
+    })
+  }
+  return openrouterSession
+}
+
+async function ensureOpenRouterDefaultModel(): Promise<AiSettings> {
+  const key = openrouter().getApiKey()
+  if (!key) return loadSettings()
+  return assignDefaultOpenRouterModel({
+    loadSettings,
+    saveSettings,
+    listModels: () => listOpenRouterModelInfos(key)
+  })
 }
 
 async function chatgptAccessTokenFor(settings: AiSettings): Promise<string | undefined> {
@@ -146,6 +188,7 @@ function mergeKeys(overrides?: Record<string, string>): ProviderKeys {
   const stored = loadKeys()
   const merged: Record<string, string> = { ...stored }
   for (const [key, value] of Object.entries(overrides ?? {})) {
+    if (key === OPENROUTER_KEY_STORE_ID) continue
     if (value) merged[key] = value
   }
   return merged
@@ -180,7 +223,7 @@ function loadKeys(): Record<string, string> {
 function saveKeys(keys: Record<string, string>): void {
   const enc: Record<string, string> = {}
   for (const [k, v] of Object.entries(keys)) enc[k] = encryptSecret(v)
-  writeFileSync(keysPath(), JSON.stringify(enc, null, 2), 'utf8')
+  textFiles.write(keysPath(), JSON.stringify(enc, null, 2))
 }
 
 function createWindow(): void {
@@ -286,6 +329,7 @@ app.on('window-all-closed', () => {
 function abortActiveAiRequests(): void {
   abortAllInFlight()
   chatgptSession?.cancelSignIn()
+  openrouterSession?.cancelSignIn()
   activeChat = null
 }
 
@@ -402,7 +446,8 @@ ipcMain.handle('settings:get', async () => ({
   settings: loadSettings(),
   keysPresent: Object.fromEntries(Object.entries(loadKeys()).map(([k, v]) => [k, Boolean(v)])),
   encryptionAvailable: safeStorage.isEncryptionAvailable(),
-  chatgpt: chatgpt().getPublicStatus()
+  chatgpt: chatgpt().getPublicStatus(),
+  openrouter: openrouter().getPublicStatus()
 }))
 
 ipcMain.handle('settings:save', async (_e, payload: { settings: AiSettings; keys?: Record<string, string> }) => {
@@ -411,14 +456,18 @@ ipcMain.handle('settings:save', async (_e, payload: { settings: AiSettings; keys
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
-  if (payload.keys && Object.values(payload.keys).some(Boolean)) {
-    if (!safeStorage.isEncryptionAvailable()) {
-      return {
-        ok: false,
-        error: 'OS 보안 저장소(safeStorage)를 사용할 수 없어 API 키를 저장하지 않았습니다. 평문 저장은 허용되지 않습니다.'
+  if (payload.keys) {
+    const incoming = { ...payload.keys }
+    delete incoming[OPENROUTER_KEY_STORE_ID]
+    if (Object.values(incoming).some(Boolean)) {
+      if (!safeStorage.isEncryptionAvailable()) {
+        return {
+          ok: false,
+          error: 'OS 보안 저장소(safeStorage)를 사용할 수 없어 API 키를 저장하지 않았습니다. 평문 저장은 허용되지 않습니다.'
+        }
       }
+      saveKeys({ ...loadKeys(), ...incoming })
     }
-    saveKeys({ ...loadKeys(), ...payload.keys })
   }
   return { ok: true }
 })
@@ -431,7 +480,7 @@ ipcMain.handle('ai:testConnection', async (_e, payload: { settings: AiSettings; 
   try {
     return await testProviderConnection(payload.settings, mergeKeys(payload.keys), controller.signal, await chatgptAccessTokenFor(payload.settings))
   } catch (error) {
-    return { ok: false, message: redactUnknown(error) }
+    return { ok: false, message: payload.settings.provider === 'openrouter' ? redactOpenRouterUnknown(error) : redactUnknown(error) }
   } finally {
     unregisterInFlight('ai:testConnection', controller)
   }
@@ -443,7 +492,7 @@ ipcMain.handle('ai:listModels', async (_e, payload: { settings: AiSettings; keys
   try {
     return await listProviderModels(payload.settings, mergeKeys(payload.keys), controller.signal, await chatgptAccessTokenFor(payload.settings))
   } catch (error) {
-    return { ok: false, models: [], error: redactUnknown(error) }
+    return { ok: false, models: [], error: payload.settings.provider === 'openrouter' ? redactOpenRouterUnknown(error) : redactUnknown(error) }
   } finally {
     unregisterInFlight('ai:listModels', controller)
   }
@@ -484,6 +533,32 @@ ipcMain.handle('chatgpt:welcomeSeen', async () => chatgpt().markWelcomeSeen())
 ipcMain.handle('chatgpt:openUsage', async () => {
   await shell.openExternal(CHATGPT_USAGE_SETTINGS_URL)
   return true
+})
+
+ipcMain.handle('openrouter:status', async () => openrouter().getPublicStatus())
+
+ipcMain.handle('openrouter:signIn', async () => {
+  const controller = new AbortController()
+  registerInFlight('openrouter:signIn', controller)
+  try {
+    const status = await openrouter().signIn({ signal: controller.signal })
+    const settings = status.connected ? await ensureOpenRouterDefaultModel() : loadSettings()
+    return { ok: true, status, settings }
+  } catch (error) {
+    return { ok: false, error: redactOpenRouterUnknown(error), status: openrouter().getPublicStatus(), settings: loadSettings() }
+  } finally {
+    unregisterInFlight('openrouter:signIn', controller)
+  }
+})
+
+ipcMain.handle('openrouter:cancelSignIn', async () => {
+  openrouter().cancelSignIn()
+  return openrouter().getPublicStatus()
+})
+
+ipcMain.handle('openrouter:disconnect', async () => {
+  abortActiveAiRequests()
+  return { ok: true, status: openrouter().disconnect() }
 })
 
 ipcMain.handle('ai:cancel', async () => {
@@ -577,6 +652,12 @@ ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; proj
   } catch (error) {
     if (!event.sender.isDestroyed()) {
       event.sender.send('ai:chunk', { type: 'error', error: redactUnknown(error) })
+    }
+    return true
+  }
+  if (settings.provider === 'openrouter' && !keys.openrouter) {
+    if (!event.sender.isDestroyed()) {
+      event.sender.send('ai:chunk', { type: 'error', error: 'OpenRouter에 로그인해 주세요.' })
     }
     return true
   }

@@ -18,6 +18,20 @@ export interface LoopbackListener {
   close: () => Promise<void>
 }
 
+export interface LoopbackListenOptions {
+  timeoutMs?: number
+  signal?: AbortSignal
+  preferredPort?: number
+  bindHost?: string
+  callbackHost?: string
+  callbackPath?: string
+  allowedHosts?: string[]
+  cancelMessage?: string
+  timeoutMessage?: string
+  successTitle?: string
+  successBody?: string
+}
+
 function htmlPage(title: string, body: string): string {
   return `<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>${title}</title></head><body><p>${body}</p></body></html>`
 }
@@ -33,14 +47,14 @@ function parseCallback(url: URL): LoopbackCallback {
   }
 }
 
-function listen(server: Server, port: number): Promise<number> {
+function listen(server: Server, port: number, bindHost: string): Promise<number> {
   return new Promise((resolve, reject) => {
     const onError = (error: Error) => {
       server.off('error', onError)
       reject(error)
     }
     server.once('error', onError)
-    server.listen(port, CHATGPT_CALLBACK_HOST, () => {
+    server.listen(port, bindHost, () => {
       server.off('error', onError)
       const address = server.address()
       if (!address || typeof address === 'string') {
@@ -52,12 +66,26 @@ function listen(server: Server, port: number): Promise<number> {
   })
 }
 
-export async function startLoopbackListener(options?: {
-  timeoutMs?: number
-  signal?: AbortSignal
-  preferredPort?: number
-}): Promise<LoopbackListener> {
+function hostAllowed(hostHeader: string, allowedHosts: string[]): boolean {
+  return allowedHosts.some((host) => hostHeader === host || hostHeader.startsWith(`${host}:`))
+}
+
+export function loopbackRedirectUriFor(host: string, port: number, path: string): string {
+  const normalized = path.startsWith('/') ? path : `/${path}`
+  return `http://${host}:${port}${normalized}`
+}
+
+export async function startLoopbackListener(options?: LoopbackListenOptions): Promise<LoopbackListener> {
   const timeoutMs = options?.timeoutMs ?? CHATGPT_SIGN_IN_TIMEOUT_MS
+  const bindHost = options?.bindHost ?? CHATGPT_CALLBACK_HOST
+  const callbackHost = options?.callbackHost ?? bindHost
+  const callbackPath = options?.callbackPath ?? CHATGPT_CALLBACK_PATH
+  const allowedHosts = options?.allowedHosts ?? [...new Set([bindHost, callbackHost])]
+  const cancelMessage = options?.cancelMessage ?? 'ChatGPT 로그인이 취소되었습니다.'
+  const timeoutMessage = options?.timeoutMessage ?? 'ChatGPT 로그인 시간이 초과되었습니다. 다시 시도해 주세요.'
+  const successTitle = options?.successTitle ?? 'Sign in with ChatGPT'
+  const successBody = options?.successBody ?? '로그인이 완료되었습니다. 이 창을 닫고 앱으로 돌아가 주세요.'
+
   let settled = false
   let timer: ReturnType<typeof setTimeout> | null = null
   let resolveResult: (value: LoopbackCallback) => void = () => undefined
@@ -66,6 +94,7 @@ export async function startLoopbackListener(options?: {
     resolveResult = resolve
     rejectResult = reject
   })
+  void result.catch(() => undefined)
 
   const finish = (error?: Error, value?: LoopbackCallback) => {
     if (settled) return
@@ -77,39 +106,39 @@ export async function startLoopbackListener(options?: {
   }
 
   const onAbort = () => {
-    finish(Object.assign(new Error('ChatGPT 로그인이 취소되었습니다.'), { name: 'AbortError' }))
+    finish(Object.assign(new Error(cancelMessage), { name: 'AbortError' }))
   }
 
   const handler = (req: IncomingMessage, res: ServerResponse) => {
     const host = req.headers.host ?? ''
-    if (!host.startsWith(`${CHATGPT_CALLBACK_HOST}:`) && host !== CHATGPT_CALLBACK_HOST) {
+    if (!hostAllowed(host, allowedHosts)) {
       res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
       res.end('invalid host')
       return
     }
-    const url = new URL(req.url ?? '/', `http://${CHATGPT_CALLBACK_HOST}`)
-    if (req.method !== 'GET' || url.pathname !== CHATGPT_CALLBACK_PATH) {
+    const url = new URL(req.url ?? '/', `http://${callbackHost}`)
+    if (req.method !== 'GET' || url.pathname !== callbackPath) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
       res.end('not found')
       return
     }
     const callback = parseCallback(url)
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-    res.end(htmlPage('Sign in with ChatGPT', '로그인이 완료되었습니다. 이 창을 닫고 앱으로 돌아가 주세요.'))
+    res.end(htmlPage(successTitle, successBody))
     finish(undefined, callback)
   }
 
   let server = createServer(handler)
   let port: number
   try {
-    port = await listen(server, options?.preferredPort ?? CHATGPT_PREFERRED_CALLBACK_PORT)
+    port = await listen(server, options?.preferredPort ?? CHATGPT_PREFERRED_CALLBACK_PORT, bindHost)
   } catch {
     server = createServer(handler)
-    port = await listen(server, 0)
+    port = await listen(server, 0, bindHost)
   }
 
   timer = setTimeout(() => {
-    finish(new Error('ChatGPT 로그인 시간이 초과되었습니다. 다시 시도해 주세요.'))
+    finish(new Error(timeoutMessage))
   }, timeoutMs)
 
   if (options?.signal) {
@@ -123,7 +152,7 @@ export async function startLoopbackListener(options?: {
     })
 
   const close = async () => {
-    finish(Object.assign(new Error('ChatGPT 로그인이 취소되었습니다.'), { name: 'AbortError' }))
+    finish(Object.assign(new Error(cancelMessage), { name: 'AbortError' }))
     await closeServer()
   }
 
@@ -136,8 +165,13 @@ export async function startLoopbackListener(options?: {
     }
   )
 
+  const redirectUri =
+    callbackHost === CHATGPT_CALLBACK_HOST && callbackPath === CHATGPT_CALLBACK_PATH
+      ? loopbackRedirectUri(port)
+      : loopbackRedirectUriFor(callbackHost, port, callbackPath)
+
   return {
-    redirectUri: loopbackRedirectUri(port),
+    redirectUri,
     port,
     result,
     close

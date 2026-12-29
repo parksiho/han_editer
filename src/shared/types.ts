@@ -219,7 +219,7 @@ export interface OpenDocumentResult {
   hwpNotice?: string
 }
 
-export type AiProviderId = 'openai' | 'anthropic' | 'xai' | 'gemini' | 'ollama' | 'openai-compat' | 'chatgpt'
+export type AiProviderId = 'openai' | 'anthropic' | 'xai' | 'gemini' | 'ollama' | 'openai-compat' | 'chatgpt' | 'openrouter'
 
 export interface AiSettings {
   provider: AiProviderId
@@ -232,6 +232,7 @@ export interface AiSettings {
   customBaseUrl: string
   customModel: string
   chatgptModel: string
+  openrouterModel: string
 }
 
 export interface ChatGptPublicAccount {
@@ -252,6 +253,11 @@ export interface ChatGptPublicStatus {
   email?: string
   name?: string
   accounts: ChatGptPublicAccount[]
+}
+
+export interface OpenRouterPublicStatus {
+  connected: boolean
+  encryptionAvailable: boolean
 }
 
 export interface HwpxStructuredSection {
@@ -343,7 +349,8 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   ollamaModel: 'llama3.2',
   customBaseUrl: '',
   customModel: '',
-  chatgptModel: ''
+  chatgptModel: '',
+  openrouterModel: ''
 }
 
 export const HWP_VIEW_ONLY_NOTICE =
