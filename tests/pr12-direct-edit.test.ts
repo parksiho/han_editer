@@ -6,7 +6,8 @@ import { installRhwpRuntimePolyfill } from '../src/shared/rhwp/polyfill'
 import { loadHwpxPackage } from '../src/shared/hwpx/package'
 import { indexHwpxPackage } from '../src/shared/hwpx/indexer'
 import { PatchHistory } from '../src/shared/hwpx/transaction'
-import { descendants, parseXml, serializeXml } from '../src/shared/hwpx/xml'
+import { attr, childElements, descendants, directRuns, parseXml, serializeXml } from '../src/shared/hwpx/xml'
+import { DEFAULT_TAB_ATTRS, readDirectEditParagraph } from '../src/shared/hwpx/direct-edit-text'
 import { extractXlsxText } from '../src/shared/refs/xlsx-extract'
 import {
   HWP_DIRECT_EDIT_NOTICE,
@@ -228,6 +229,97 @@ describe('PR12 direct document edit', () => {
     expect(isProposalStale(0, 0)).toBe(false)
     expect(isProposalStale(0, 1)).toBe(true)
     expect(STALE_AI_PROPOSAL_NOTICE).toMatch(/AI 제안/)
+  })
+
+  it('round-trips tabs, line breaks, and special spaces inside hp:t for direct edits', async () => {
+    const bytes = readFileSync(fixturePath)
+    const pkg = await loadHwpxPackage(bytes)
+    const xml = pkg.getText('Contents/section0.xml')
+    const marked = xml.replace(
+      '<hp:t>본 문서는 가상 기관의 에너지관리시스템(EMS) 구축 과제 산출 서식 예시입니다. 수행기관은 (주)샘플기업입니다.</hp:t>',
+      '<hp:t>앞<hp:tab width="2400" leader="3" type="2"/>가운데<hp:lineBreak/>뒤<hp:nbSpace/><hp:fwSpace/>끝</hp:t>'
+    )
+    expect(marked).not.toBe(xml)
+    pkg.setData('Contents/section0.xml', marked)
+    const history = new PatchHistory(pkg, bytes)
+    const intro = history.index().paragraphs.find((p) => p.nodeId === 'sec0:pord:3')
+    expect(intro).toBeTruthy()
+    const readable = inspectParagraphEditability(history.current.getText('Contents/section0.xml'), 'Contents/section0.xml', intro!.nodeId)
+    expect(readable.ok).toBe(true)
+    if (!readable.ok) return
+    expect(readable.text).toBe('앞\t가운데\n뒤\u00A0\u3000끝')
+
+    await history.applyTurn([buildDirectEditOp(intro!.nodeId, '앞\t가운데\n뒤\u00A0\u3000끝!')])
+    const afterXml = history.current.getText('Contents/section0.xml')
+    expect(afterXml).toContain('<hp:tab width="2400" leader="3" type="2"/>')
+    expect(afterXml).toContain('<hp:lineBreak')
+    expect(afterXml).toContain('<hp:nbSpace')
+    expect(afterXml).toContain('<hp:fwSpace')
+    const afterDoc = parseXml(afterXml)
+    const afterPara = descendants(afterDoc, 'p')[3]
+    const afterRead = readDirectEditParagraph(afterPara)
+    expect(afterRead.ok && afterRead.text).toBe('앞\t가운데\n뒤\u00A0\u3000끝!')
+
+    await history.applyTurn([buildDirectEditOp(intro!.nodeId, '앞\t가운데\n뒤\u00A0\u3000끝!\t추가')])
+    const withNewTab = history.current.getText('Contents/section0.xml')
+    expect(withNewTab).toContain(`<hp:tab width="${DEFAULT_TAB_ATTRS.width}" leader="${DEFAULT_TAB_ATTRS.leader}" type="${DEFAULT_TAB_ATTRS.type}"/>`)
+    expect(withNewTab).toContain('<hp:tab width="2400" leader="3" type="2"/>')
+  })
+
+  it('refuses direct edit when hp:t contains an unknown inline element', async () => {
+    const bytes = readFileSync(fixturePath)
+    const pkg = await loadHwpxPackage(bytes)
+    const xml = pkg.getText('Contents/section0.xml')
+    pkg.setData(
+      'Contents/section0.xml',
+      xml.replace(
+        '<hp:t>본 문서는 가상 기관의 에너지관리시스템(EMS) 구축 과제 산출 서식 예시입니다. 수행기관은 (주)샘플기업입니다.</hp:t>',
+        '<hp:t>본문<hp:foo/>유지</hp:t>'
+      )
+    )
+    expect(inspectParagraphEditability(pkg.getText('Contents/section0.xml'), 'Contents/section0.xml', 'sec0:pord:3').ok).toBe(false)
+  })
+
+  it('preserves untouched run styles on direct edit and still flattens AI update_paragraph', async () => {
+    const bytes = readFileSync(fixturePath)
+    const pkg = await loadHwpxPackage(bytes)
+    const history = new PatchHistory(pkg, bytes)
+    const title = history.index().paragraphs.find((p) => p.nodeId === 'sec0:pord:0')
+    expect(title).toBeTruthy()
+    await history.applyTurn([buildDirectEditOp(title!.nodeId, '샘플 EMS 구축 과제 성과 산출 서식 수정')])
+    const directDoc = parseXml(history.current.getText('Contents/section0.xml'))
+    const directPara = descendants(directDoc, 'p')[0]
+    const directRunsAfter = directRuns(directPara).map((run) => ({
+      charPr: attr(run, 'charPrIDRef'),
+      text: childElements(run, 't').map((t) => t.textContent ?? '').join('')
+    }))
+    expect(directRunsAfter.some((run) => run.charPr === '1' && run.text.includes('샘플 EMS 구축 과제'))).toBe(true)
+    expect(directRunsAfter.some((run) => run.charPr === '0' && run.text.includes('성과 산출 서식 수정'))).toBe(true)
+
+    await history.undo()
+    await history.applyTurn([{ type: 'update_paragraph', nodeId: title!.nodeId, newText: '샘플 EMS 구축 과제 성과 산출 서식 수정' }])
+    const aiDoc = parseXml(history.current.getText('Contents/section0.xml'))
+    const aiPara = descendants(aiDoc, 'p')[0]
+    const firstTextRun = directRuns(aiPara).find((run) => childElements(run, 't').some((t) => (t.textContent ?? '').includes('수정')))
+    expect(firstTextRun).toBeTruthy()
+    expect(childElements(firstTextRun!, 't').map((t) => t.textContent ?? '').join('')).toContain('샘플 EMS 구축 과제 성과 산출 서식 수정')
+  })
+
+  it('applies a direct edit that spans multiple runs without dropping later run styles', async () => {
+    const bytes = readFileSync(fixturePath)
+    const pkg = await loadHwpxPackage(bytes)
+    const history = new PatchHistory(pkg, bytes)
+    await history.applyTurn([buildDirectEditOp('sec0:pord:0', '샘플 EMS 한 줄 서식')])
+    const doc = parseXml(history.current.getText('Contents/section0.xml'))
+    const para = descendants(doc, 'p')[0]
+    const runs = directRuns(para).map((run) => ({
+      charPr: attr(run, 'charPrIDRef'),
+      text: childElements(run, 't').map((t) => t.textContent ?? '').join('')
+    }))
+    expect(runs.some((run) => run.charPr === '1' && run.text.includes('샘플 EMS'))).toBe(true)
+    expect(runs.some((run) => run.charPr === '0' && run.text.includes('서식'))).toBe(true)
+    const readable = readDirectEditParagraph(para)
+    expect(readable.ok && readable.text).toBe('샘플 EMS 한 줄 서식')
   })
 
   it('refuses paragraphs that have no editable run', async () => {

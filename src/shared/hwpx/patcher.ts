@@ -42,6 +42,7 @@ import {
   sanitizeXmlText,
   serializeXml
 } from './xml'
+import { readDirectEditParagraph, writeDirectEditParagraph } from './direct-edit-text'
 import {
   applyBodyCharPrToGuideRuns,
   applyCharPrToParagraph,
@@ -1203,6 +1204,19 @@ function applyReplaceText(target: ResolvedTarget, op: Extract<PatchOp, { type: '
 
 function applyUpdateParagraph(batch: PatchBatch, target: ResolvedTarget, op: Extract<PatchOp, { type: 'update_paragraph' }>): DocumentChange {
   if (!target.para) throw new PatchError(`문단을 찾을 수 없습니다: ${op.nodeId}`)
+  if (op.preserveRuns) {
+    const readable = readDirectEditParagraph(target.para)
+    if (!readable.ok) throw new PatchError(readable.reason)
+    const before = readable.text
+    try {
+      writeDirectEditParagraph(target.para, op.newText)
+    } catch (error) {
+      throw new PatchError(error instanceof Error ? error.message : String(error))
+    }
+    normalizeGuideStyles(batch, target.para, before)
+    const after = readDirectEditParagraph(target.para)
+    return { nodeId: op.nodeId, kind: 'modified', before, after: after.ok ? after.text : sanitizeXmlText(op.newText) }
+  }
   const before = paragraphDirectText(target.para)
   writeDirectText(target.para, op.newText)
   normalizeGuideStyles(batch, target.para, before)

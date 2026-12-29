@@ -13,9 +13,9 @@ import {
   directRuns,
   isElement,
   localName,
-  paragraphDirectText,
   parseXml
 } from './xml'
+import { readDirectEditParagraph } from './direct-edit-text'
 
 export const HWP_DIRECT_EDIT_NOTICE =
   '.hwp 문서는 읽기 전용입니다. 직접 편집은 .hwpx에서만 할 수 있습니다.'
@@ -433,7 +433,9 @@ export function inspectParagraphEditability(sectionXml: string, sectionPathName:
     if (directRuns(para).length === 0) return { ok: false, reason: UNSAFE_PARAGRAPH_EDIT_NOTICE }
     const before = preservedCounts(para)
     if (before.run < 1) return { ok: false, reason: UNSAFE_PARAGRAPH_EDIT_NOTICE }
-    return { ok: true, text: paragraphDirectText(para) }
+    const readable = readDirectEditParagraph(para)
+    if (!readable.ok) return { ok: false, reason: UNSAFE_PARAGRAPH_EDIT_NOTICE }
+    return { ok: true, text: readable.text }
   } catch {
     return { ok: false, reason: UNRESOLVED_EDIT_TARGET_NOTICE }
   }
@@ -650,5 +652,5 @@ export function resolveDirectEditTarget(
 }
 
 export function buildDirectEditOp(nodeId: string, newText: string): PatchOp {
-  return { type: 'update_paragraph', nodeId, newText }
+  return { type: 'update_paragraph', nodeId, newText, preserveRuns: true }
 }

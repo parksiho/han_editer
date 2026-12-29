@@ -26,6 +26,7 @@ export interface UpdateParagraphOp {
   type: 'update_paragraph'
   nodeId: string
   newText: string
+  preserveRuns?: boolean
 }
 
 export interface FillTableCellOp {
