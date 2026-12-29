@@ -679,11 +679,13 @@ ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; proj
   let messages = [...payload.messages]
   const preset = payload.presetId ? promptStore().get(payload.presetId) : undefined
   if (history) {
+    const question = [...payload.messages].reverse().find((message) => message.role === 'user')?.content ?? ''
     messages.unshift({
       role: 'system',
       content: buildSystemPrompt(history.index(), history.index().formSlots, {
         extraPreset: preset?.body,
-        migratePrior: Boolean(payload.migratePrior)
+        migratePrior: Boolean(payload.migratePrior),
+        question
       })
     })
   }

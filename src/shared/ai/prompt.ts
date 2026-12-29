@@ -25,6 +25,70 @@ export interface BuildPromptOptions {
   extraPreset?: string
   migratePrior?: boolean
   textPatchFallback?: boolean
+  question?: string
+}
+
+export const FORM_SLOT_PROMPT_LIMIT = 80
+export const BODY_PARAGRAPH_PROMPT_LIMIT = 40
+const PROMPT_VALUE_CLIP = 160
+
+function clipPromptValue(text: string, limit = PROMPT_VALUE_CLIP): string {
+  const compact = text.replace(/\s+/g, ' ').trim()
+  if (compact.length <= limit) return compact
+  return `${compact.slice(0, Math.max(0, limit - 1))}…`
+}
+
+function questionTokens(question: string): string[] {
+  const words = question
+    .toLowerCase()
+    .split(/[^0-9a-zA-Z가-힣]+/g)
+    .map((token) => token.trim())
+    .filter((token) => token.length >= 2)
+  const hangul = question.replace(/[^가-힣]/g, '')
+  const grams: string[] = []
+  for (let i = 0; i < hangul.length - 1; i++) grams.push(hangul.slice(i, i + 2))
+  return [...new Set([...words, ...grams])]
+}
+
+function scoreAgainstQuestion(haystack: string, tokens: string[]): number {
+  if (tokens.length === 0) return 0
+  const lower = haystack.toLowerCase()
+  return tokens.reduce((score, token) => score + (lower.includes(token) ? 1 : 0), 0)
+}
+
+export function selectPromptSlots(slots: FormSlot[], question = '', limit = FORM_SLOT_PROMPT_LIMIT): FormSlot[] {
+  if (slots.length <= limit) return slots
+  const tokens = questionTokens(question)
+  return slots
+    .map((slot, index) => ({
+      slot,
+      index,
+      score: scoreAgainstQuestion(`${slot.labelText} ${slot.currentText} ${slot.targetNodeId} ${slot.headerContext.join(' ')}`, tokens)
+    }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .slice(0, limit)
+    .sort((a, b) => a.index - b.index)
+    .map((item) => item.slot)
+}
+
+export function selectPromptParagraphs(
+  paragraphs: Array<{ nodeId: string; text: string; inHeaderFooter: boolean; cellNodeId?: string }>,
+  question = '',
+  limit = BODY_PARAGRAPH_PROMPT_LIMIT
+): Array<{ nodeId: string; text: string }> {
+  const body = paragraphs.filter((paragraph) => !paragraph.inHeaderFooter && !paragraph.cellNodeId)
+  if (body.length <= limit) return body.map((paragraph) => ({ nodeId: paragraph.nodeId, text: paragraph.text }))
+  const tokens = questionTokens(question)
+  return body
+    .map((paragraph, index) => ({
+      paragraph,
+      index,
+      score: scoreAgainstQuestion(`${paragraph.text} ${paragraph.nodeId}`, tokens)
+    }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .slice(0, limit)
+    .sort((a, b) => a.index - b.index)
+    .map((item) => ({ nodeId: item.paragraph.nodeId, text: item.paragraph.text }))
 }
 
 export const PATCH_JSON_FALLBACK_GUIDE = [
@@ -50,12 +114,15 @@ export function buildSystemPrompt(
   slots: FormSlot[] = index?.formSlots ?? [],
   options: BuildPromptOptions = {}
 ): string {
-  const slotLines = slots
-    .slice(0, 80)
+  const selectedSlots = selectPromptSlots(slots, options.question ?? '')
+  const slotLines = selectedSlots
     .map(
       (s) =>
-        `- slot ${s.slotId} | label="${s.labelText}" | target=${s.targetNodeId} | current="${s.currentText}" | headers=${s.headerContext.join(' / ')}`
+        `- slot ${s.slotId} | label="${s.labelText}" | target=${s.targetNodeId} | current="${clipPromptValue(s.currentText)}" | headers=${s.headerContext.join(' / ')}`
     )
+    .join('\n')
+  const paragraphLines = selectPromptParagraphs(index?.paragraphs ?? [], options.question ?? '')
+    .map((paragraph) => `- paragraph ${paragraph.nodeId} | current="${clipPromptValue(paragraph.text)}"`)
     .join('\n')
 
   return [
@@ -68,6 +135,7 @@ export function buildSystemPrompt(
     '이미지는 insert_image 로 삽입하십시오.',
     '페이지 번호는 set_page_number 로 추가·갱신·제거하고, 페이지 여백은 set_page_margins 로 mm 단위(0~100)로 조절하십시오.',
     '슬롯을 채울 때는 고유한 nodeId를 사용하십시오. 라벨이 없거나 여러 슬롯과 일치하면 추측하지 말고 오류로 보고하십시오.',
+    '이미 값이 있는 칸도 다시 고칠 수 있습니다. 칸은 fill_table_cell 로, 본문 문단은 update_paragraph 로 제안하십시오.',
     ANTI_FABRICATION_RULE,
     PROMPT_INJECTION_DEFENSE_RULE,
     '확인되지 않은 값은 빈칸으로 두지 말고 `[확인 필요: ○○○]` 형식으로 남기십시오.',
@@ -76,7 +144,9 @@ export function buildSystemPrompt(
     '응답은 설명 후 JSON 도구 호출 목록을 포함하십시오.',
     options.textPatchFallback ? PATCH_JSON_FALLBACK_GUIDE : '',
     '사용 가능한 서식 슬롯:',
-    slotLines || '(슬롯 없음)'
+    slotLines || '(슬롯 없음)',
+    '사용 가능한 본문 문단:',
+    paragraphLines || '(문단 없음)'
   ]
     .filter(Boolean)
     .join('\n')

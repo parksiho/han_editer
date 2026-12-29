@@ -128,13 +128,45 @@ export function discoverFormSlots(tables: IndexedTable[]): FormSlot[] {
       .map((c) => c.text.trim())
       .filter(Boolean)
 
-    for (const cell of table.cells) {
-      if (!looksLikeLabel(cell.text)) continue
+    const preferredTarget = (cell: IndexedCell): IndexedCell | null => {
       const right = grid.get(`${cell.rowAddr}:${cell.colAddr + cell.colSpan}`)
       const below = grid.get(`${cell.rowAddr + cell.rowSpan}:${cell.colAddr}`)
-      const target = right && right.nodeId !== cell.nodeId ? right : below && below.nodeId !== cell.nodeId ? below : null
+      if (right && right.nodeId !== cell.nodeId) return right
+      if (below && below.nodeId !== cell.nodeId) return below
+      return null
+    }
+    const valueMemo = new Map<string, boolean>()
+    const isValueCell = (cell: IndexedCell, stack: Set<string>): boolean => {
+      const cached = valueMemo.get(cell.nodeId)
+      if (cached != null) return cached
+      if (stack.has(cell.nodeId)) return false
+      stack.add(cell.nodeId)
+      const left = cell.colAddr > 0 ? grid.get(`${cell.rowAddr}:${cell.colAddr - 1}`) : undefined
+      const above = cell.rowAddr > 0 ? grid.get(`${cell.rowAddr - 1}:${cell.colAddr}`) : undefined
+      const fromLeft = Boolean(
+        left && left.nodeId !== cell.nodeId && looksLikeLabel(left.text) && !isValueCell(left, stack)
+      )
+      const fromAbove = Boolean(
+        above &&
+          above.nodeId !== cell.nodeId &&
+          above.colAddr === cell.colAddr &&
+          above.colSpan === cell.colSpan &&
+          looksLikeLabel(above.text) &&
+          !isValueCell(above, stack) &&
+          preferredTarget(above)?.nodeId === cell.nodeId
+      )
+      const value = fromLeft || fromAbove
+      valueMemo.set(cell.nodeId, value)
+      stack.delete(cell.nodeId)
+      return value
+    }
+
+    for (const cell of table.cells) {
+      if (!looksLikeLabel(cell.text)) continue
+      if (isValueCell(cell, new Set())) continue
+      const target = preferredTarget(cell)
       if (!target) continue
-      if (looksLikeLabel(target.text) && target.text.trim() !== '') continue
+      if (looksLikeLabel(target.text) && target.text.trim() !== '' && !isValueCell(target, new Set())) continue
       slots.push({
         slotId: `${cell.nodeId}->${target.nodeId}`,
         labelNodeId: cell.nodeId,
