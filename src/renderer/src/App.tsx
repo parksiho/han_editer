@@ -7,7 +7,22 @@ import { extractPatchOpsFromText } from '../../shared/ai/providers'
 import { isAllowedOllamaBaseUrl } from '../../shared/ai/ollama-url'
 import { isAllowedHttpBaseUrl } from '../../shared/ai/http-url'
 import { mergeOpenRouterLoginSettings } from '../../shared/ai/openrouter-settings'
-import { renderDocumentPages } from './rhwp-viewer'
+import { hitTestDocumentPage, renderDocumentPages } from './rhwp-viewer'
+import {
+  HWP_DIRECT_EDIT_NOTICE,
+  STALE_AI_PROPOSAL_NOTICE,
+  STALE_AI_STREAM_NOTICE,
+  UNRESOLVED_EDIT_TARGET_NOTICE,
+  buildDirectEditOp,
+  canDirectEditDocument,
+  clientPointToPagePoint,
+  inlineEditKeyAction,
+  isProposalStale,
+  readHwpxSectionXmls,
+  resolveDirectEditTarget,
+  shouldApplyInlineEdit,
+  type DirectEditTarget
+} from '../../shared/hwpx/direct-edit'
 import { REFERENCE_FILE_FORMAT_HINT } from '../../shared/refs/allowed-formats'
 import {
   assistantBubbleText,
@@ -21,7 +36,8 @@ import {
 } from '../../shared/ai/chat-ui'
 
 type ChatItem = ChatHistoryItem
-type Proposal = { ops: PatchOp[]; raw: string }
+type Proposal = { ops: PatchOp[]; raw: string; baseRevision: number }
+type InlineEditState = DirectEditTarget & { draft: string }
 type LastChatRequest = {
   messages: Array<{ role: 'user' | 'assistant'; content: string }>
   migratePrior: boolean
@@ -102,6 +118,8 @@ export default function App() {
   const [status, setStatus] = useState('문서를 열어 주세요.')
   const [errorBanner, setErrorBanner] = useState('')
   const [targetNodeId, setTargetNodeId] = useState('')
+  const [currentBytes, setCurrentBytes] = useState('')
+  const [inlineEdit, setInlineEdit] = useState<InlineEditState | null>(null)
   const [templates, setTemplates] = useState<PromptTemplate[]>([])
   const [presetId, setPresetId] = useState('')
   const [templateName, setTemplateName] = useState('')
@@ -116,7 +134,18 @@ export default function App() {
   const chatLogRef = useRef<HTMLDivElement>(null)
   const proposalFromStreamRef = useRef(false)
   const acceptChunksRef = useRef(false)
+  const viewerRef = useRef<HTMLDivElement>(null)
+  const pageWrapRef = useRef<HTMLDivElement>(null)
+  const inlineInputRef = useRef<HTMLTextAreaElement>(null)
+  const inlineEditRef = useRef<InlineEditState | null>(null)
+  const applyingInlineRef = useRef(false)
+  const skipInlineBlurRef = useRef(false)
+  const docRevisionRef = useRef(0)
+  const streamBaseRevisionRef = useRef(0)
+  const currentBytesRef = useRef('')
   chatRef.current = chat
+  inlineEditRef.current = inlineEdit
+  currentBytesRef.current = currentBytes
 
   function showError(error: unknown, fallback: string) {
     const message = error instanceof Error ? error.message : fallback
@@ -188,7 +217,7 @@ export default function App() {
         const op = { type: c.toolName, ...(c.toolArgs ?? {}) } as PatchOp
         streamedOpsRef.current = [...streamedOpsRef.current, op]
         proposalFromStreamRef.current = true
-        setProposal({ ops: streamedOpsRef.current, raw: c.toolName })
+        setProposal({ ops: streamedOpsRef.current, raw: c.toolName, baseRevision: streamBaseRevisionRef.current })
         setChat((prev) => markAssistantProposalNotice(prev))
       }
       if (c.type === 'error') {
@@ -217,10 +246,42 @@ export default function App() {
     setStatus(message)
   }
 
-  async function refreshViewer(bytesBase64: string) {
+  function bumpDocumentRevision() {
+    docRevisionRef.current += 1
+    return docRevisionRef.current
+  }
+
+  function rememberBytes(bytesBase64: string) {
+    currentBytesRef.current = bytesBase64
+    setCurrentBytes(bytesBase64)
+  }
+
+  async function refreshViewer(bytesBase64: string, keepView = false) {
+    const viewer = viewerRef.current
+    const scrollTop = viewer?.scrollTop ?? 0
+    const scrollLeft = viewer?.scrollLeft ?? 0
+    const keptPage = page
     const rendered = await renderDocumentPages(b64ToBytes(bytesBase64))
     setSvgs(rendered.svgs)
-    setPage((p) => Math.min(p, Math.max(0, rendered.pageCount - 1)))
+    setPage(() => {
+      const max = Math.max(0, rendered.pageCount - 1)
+      return Math.min(keepView ? keptPage : keptPage, max)
+    })
+    rememberBytes(bytesBase64)
+    if (keepView) {
+      requestAnimationFrame(() => {
+        if (!viewerRef.current) return
+        viewerRef.current.scrollTop = scrollTop
+        viewerRef.current.scrollLeft = scrollLeft
+      })
+    }
+  }
+
+  function invalidateStaleAi(reason: 'edit' | 'stream') {
+    if (proposal) setProposal(null)
+    streamedOpsRef.current = []
+    proposalFromStreamRef.current = false
+    setStatus(reason === 'stream' ? STALE_AI_STREAM_NOTICE : STALE_AI_PROPOSAL_NOTICE)
   }
 
   async function openDoc() {
@@ -229,6 +290,9 @@ export default function App() {
       if (!opened) return
       setDoc(opened)
       setIndex(opened.index)
+      rememberBytes(opened.bytesBase64)
+      setInlineEdit(null)
+      docRevisionRef.current = 0
       setDirty(false)
       setChanges([])
       navRef.current.setChanges([])
@@ -252,13 +316,13 @@ export default function App() {
     }
   }
 
-  function syncDiff(nextChanges: DocumentChange[]) {
+  function syncDiff(nextChanges: DocumentChange[], keepView = false) {
     setChanges(nextChanges)
     navRef.current.setChanges(nextChanges)
     const snap = navRef.current.snapshot()
     setDiffLabel(snap.label)
     setActiveChange(snap.current)
-    if (snap.current) setPage(findTextPage(svgs, snap.current.after || snap.current.before))
+    if (!keepView && snap.current) setPage(findTextPage(svgs, snap.current.after || snap.current.before))
   }
 
   async function undo() {
@@ -268,8 +332,10 @@ export default function App() {
       setUndoCount(res.undoCount)
       setRedoCount(res.redoCount)
       setDirty(true)
-      await refreshViewer(res.bytesBase64)
-      syncDiff(res.changes)
+      bumpDocumentRevision()
+      if (proposal || streaming) invalidateStaleAi(streaming ? 'stream' : 'edit')
+      await refreshViewer(res.bytesBase64, true)
+      syncDiff(res.changes, true)
     } catch (error) {
       showError(error, '실행 취소에 실패했습니다.')
     }
@@ -282,8 +348,10 @@ export default function App() {
       setUndoCount(res.undoCount)
       setRedoCount(res.redoCount)
       setDirty(true)
-      await refreshViewer(res.bytesBase64)
-      syncDiff(res.changes)
+      bumpDocumentRevision()
+      if (proposal || streaming) invalidateStaleAi(streaming ? 'stream' : 'edit')
+      await refreshViewer(res.bytesBase64, true)
+      syncDiff(res.changes, true)
     } catch (error) {
       showError(error, '다시 실행에 실패했습니다.')
     }
@@ -407,6 +475,7 @@ export default function App() {
       userText
     }
     const gen = ++streamGenRef.current
+    streamBaseRevisionRef.current = docRevisionRef.current
     acceptChunksRef.current = true
     setChatError('')
     setCanRetry(false)
@@ -428,8 +497,15 @@ export default function App() {
         const textOps = extractPatchOpsFromText(last?.content ?? '') as unknown as PatchOp[]
         const ops = streamedOpsRef.current.length ? streamedOpsRef.current : textOps
         if (ops.length) {
+          if (isProposalStale(streamBaseRevisionRef.current, docRevisionRef.current)) {
+            streamedOpsRef.current = []
+            proposalFromStreamRef.current = false
+            setProposal(null)
+            setStatus(STALE_AI_STREAM_NOTICE)
+            return prev
+          }
           proposalFromStreamRef.current = true
-          setProposal({ ops, raw: last?.content ?? '' })
+          setProposal({ ops, raw: last?.content ?? '', baseRevision: streamBaseRevisionRef.current })
           return markAssistantProposalNotice(prev)
         }
         return prev
@@ -465,6 +541,11 @@ export default function App() {
 
   async function applyProposal() {
     if (!proposal) return
+    if (isProposalStale(proposal.baseRevision, docRevisionRef.current)) {
+      setProposal(null)
+      setStatus(STALE_AI_PROPOSAL_NOTICE)
+      return
+    }
     const selectedOps = filterSelectedOps(proposal.ops, proposalSelected)
     if (selectedOps.length === 0) {
       showError(new Error('적용할 제안 항목을 하나 이상 선택하십시오.'), '선택 항목 없음')
@@ -476,11 +557,91 @@ export default function App() {
       setUndoCount(res.undoCount)
       setRedoCount(res.redoCount)
       setDirty(true)
+      bumpDocumentRevision()
       setProposal(null)
-      await refreshViewer(res.bytesBase64)
-      syncDiff([...(changes ?? []), ...res.changes])
+      await refreshViewer(res.bytesBase64, true)
+      syncDiff([...(changes ?? []), ...res.changes], true)
     } catch (error) {
       showError(error, '패치를 적용하지 못했습니다.')
+    }
+  }
+
+  async function applyDirectParagraphEdit(nodeId: string, newText: string) {
+    const hadProposal = Boolean(proposal)
+    const wasStreaming = streaming
+    const res = await window.hanEditor.applyOps([buildDirectEditOp(nodeId, newText)])
+    setIndex(res.index)
+    setUndoCount(res.undoCount)
+    setRedoCount(res.redoCount)
+    setDirty(true)
+    bumpDocumentRevision()
+    if (hadProposal || wasStreaming) invalidateStaleAi(wasStreaming ? 'stream' : 'edit')
+    else setStatus('직접 편집을 적용했습니다.')
+    await refreshViewer(res.bytesBase64, true)
+    syncDiff([...(changes ?? []), ...res.changes], true)
+  }
+
+  async function commitInlineEdit() {
+    const current = inlineEditRef.current
+    if (!current || applyingInlineRef.current) return
+    applyingInlineRef.current = true
+    skipInlineBlurRef.current = true
+    setInlineEdit(null)
+    try {
+      if (!shouldApplyInlineEdit(current.text, current.draft)) return
+      await applyDirectParagraphEdit(current.nodeId, current.draft)
+    } catch (error) {
+      showError(error, '직접 편집을 적용하지 못했습니다.')
+    } finally {
+      applyingInlineRef.current = false
+      skipInlineBlurRef.current = false
+    }
+  }
+
+  function cancelInlineEdit() {
+    skipInlineBlurRef.current = true
+    setInlineEdit(null)
+    skipInlineBlurRef.current = false
+  }
+
+  async function onViewerClick(event: React.MouseEvent<HTMLDivElement>) {
+    if (inlineEditRef.current) return
+    if (!doc || !index) return
+    if (!canDirectEditDocument(doc.kind)) {
+      setStatus(HWP_DIRECT_EDIT_NOTICE)
+      return
+    }
+    const svg = pageWrapRef.current?.querySelector('svg')
+    if (!svg) return
+    const rect = svg.getBoundingClientRect()
+    try {
+      const bytes = b64ToBytes(currentBytesRef.current || doc.bytesBase64)
+      const pageInfoGuess = { width: Number(svg.getAttribute('width')) || rect.width, height: Number(svg.getAttribute('height')) || rect.height }
+      const point = clientPointToPagePoint(event.clientX, event.clientY, rect, pageInfoGuess.width, pageInfoGuess.height)
+      if (!point) {
+        setStatus(UNRESOLVED_EDIT_TARGET_NOTICE)
+        return
+      }
+      const snapshot = await hitTestDocumentPage(bytes, page, point.x, point.y)
+      const scaled = clientPointToPagePoint(event.clientX, event.clientY, rect, snapshot.pageInfo.width, snapshot.pageInfo.height)
+      if (!scaled) {
+        setStatus(UNRESOLVED_EDIT_TARGET_NOTICE)
+        return
+      }
+      snapshot.click = scaled
+      const sections = await readHwpxSectionXmls(bytes)
+      const resolved = resolveDirectEditTarget(snapshot, sections, index)
+      if (!resolved.ok) {
+        setStatus(resolved.reason)
+        return
+      }
+      if (proposal || streaming) {
+        setStatus(streaming ? STALE_AI_STREAM_NOTICE : STALE_AI_PROPOSAL_NOTICE)
+      }
+      setInlineEdit({ ...resolved.target, draft: resolved.target.text })
+      requestAnimationFrame(() => inlineInputRef.current?.focus())
+    } catch (error) {
+      showError(error, UNRESOLVED_EDIT_TARGET_NOTICE)
     }
   }
 
@@ -568,8 +729,10 @@ export default function App() {
     setUndoCount(res.undoCount)
     setRedoCount(res.redoCount)
     setDirty(true)
-    await refreshViewer(res.bytesBase64)
-    syncDiff([...(changes ?? []), ...res.changes])
+    bumpDocumentRevision()
+    if (proposal || streaming) invalidateStaleAi(streaming ? 'stream' : 'edit')
+    await refreshViewer(res.bytesBase64, true)
+    syncDiff([...(changes ?? []), ...res.changes], true)
     setStatus(`${image.name} 이미지를 ${nodeId} 에 삽입했습니다.`)
   }
 
@@ -637,9 +800,14 @@ export default function App() {
               {changes.length === 0 && <span className="muted">변경 내역이 없습니다.</span>}
             </div>
           )}
-          <div className="viewer">
+          <div className="viewer" ref={viewerRef}>
             {currentSvg ? (
-              <div className="page-wrap" style={{ transform: `scale(${zoom})`, transformOrigin: 'top center' }}>
+              <div
+                className="page-wrap"
+                ref={pageWrapRef}
+                style={{ transform: `scale(${zoom})`, transformOrigin: 'top center' }}
+                onClick={(e) => void onViewerClick(e)}
+              >
                 <div dangerouslySetInnerHTML={{ __html: currentSvg }} />
                 {highlights.map((h) => (
                   <div
@@ -648,9 +816,48 @@ export default function App() {
                     style={{ top: h.top, background: highlightColor(h.change.kind) }}
                   />
                 ))}
+                {inlineEdit && (
+                  <textarea
+                    ref={inlineInputRef}
+                    className="inline-edit"
+                    data-testid="inline-edit"
+                    value={inlineEdit.draft}
+                    style={{
+                      left: inlineEdit.cursorRect.x,
+                      top: inlineEdit.cursorRect.y,
+                      width: Math.max(inlineEdit.cursorRect.w, 160),
+                      minHeight: Math.max(inlineEdit.cursorRect.h, 28)
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => setInlineEdit((cur) => (cur ? { ...cur, draft: e.target.value } : cur))}
+                    onKeyDown={(e) => {
+                      const action = inlineEditKeyAction({
+                        key: e.key,
+                        shiftKey: e.shiftKey,
+                        isComposing: e.nativeEvent.isComposing,
+                        keyCode: e.keyCode
+                      })
+                      if (action === 'none' && e.key === 'Enter') return
+                      if (action === 'newline') return
+                      if (action === 'cancel') {
+                        e.preventDefault()
+                        cancelInlineEdit()
+                        return
+                      }
+                      if (action === 'apply') {
+                        e.preventDefault()
+                        void commitInlineEdit()
+                      }
+                    }}
+                    onBlur={() => {
+                      if (skipInlineBlurRef.current) return
+                      void commitInlineEdit()
+                    }}
+                  />
+                )}
               </div>
             ) : (
-              <p className="muted">왼쪽에서 .hwpx 또는 .hwp 문서를 여십시오. 렌더링은 로컬 WASM으로 오프라인 동작합니다.</p>
+              <p className="muted">왼쪽에서 .hwpx 또는 .hwp 문서를 여십시오. 문단이나 표 칸을 눌러 .hwpx 텍스트를 바로 고칠 수 있습니다. 렌더링은 로컬 WASM으로 오프라인 동작합니다.</p>
             )}
           </div>
         </section>
