@@ -12,19 +12,22 @@ import {
 } from '../src/shared/ai/ollama-budget'
 import {
   OLLAMA_NUM_CTX_CAP,
+  OLLAMA_NUM_CTX_STEPS,
   OLLAMA_SHOW_CONCURRENCY,
   chooseOllamaNumCtx,
   clipOllamaErrorDetail,
   estimateOllamaInputTokens,
   koreanOllamaFailure,
   ollamaModelsMatch,
-  parseOllamaToolArguments
+  parseOllamaToolArguments,
+  resetOllamaAutoNumCtxMemory
 } from '../src/shared/ai/ollama'
 
 const originalFetch = globalThis.fetch
 
 afterEach(() => {
   globalThis.fetch = originalFetch
+  resetOllamaAutoNumCtxMemory()
   vi.restoreAllMocks()
 })
 
@@ -103,6 +106,7 @@ describe('Ollama chat 400 investigation and recovery', () => {
     ])
     expect(body.messages.every((message) => typeof message.content === 'string' && !('images' in message))).toBe(true)
     expect(body.tools?.length).toBeGreaterThan(0)
+    expect(OLLAMA_NUM_CTX_STEPS).toContain(body.options?.num_ctx)
     expect(body.options?.num_ctx).toBeGreaterThanOrEqual(4096)
     expect(body.options?.num_ctx).toBeLessThanOrEqual(OLLAMA_NUM_CTX_CAP)
     expect(chunks.some((chunk) => chunk.type === 'text' && chunk.text === '안녕하세요')).toBe(true)
@@ -295,8 +299,10 @@ describe('Ollama chat 400 investigation and recovery', () => {
     const fitted = chooseOllamaNumCtx(estimateOllamaInputTokens([{ role: 'user', content: long }]), 131072)
     expect(fitted).toBeGreaterThan(4096)
     expect(fitted).toBeLessThanOrEqual(OLLAMA_NUM_CTX_CAP)
+    expect(OLLAMA_NUM_CTX_STEPS).toContain(fitted)
     expect(chooseOllamaNumCtx(100_000, 8192)).toBe(8192)
     expect(chooseOllamaNumCtx(100_000, 262144)).toBe(OLLAMA_NUM_CTX_CAP)
+    expect(chooseOllamaNumCtx(100_000, 1_048_576)).toBe(OLLAMA_NUM_CTX_CAP)
     expect(chooseOllamaNumCtx(100, 131072, 32768)).toBe(32768)
   })
 

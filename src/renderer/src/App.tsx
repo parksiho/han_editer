@@ -5,6 +5,7 @@ import { DiffNavigator, findTextPage, highlightColor } from '../../shared/diff/n
 import { allSelected, diffText, filterSelectedOps, localProposalPreview } from '../../shared/diff/text-diff'
 import { extractPatchOpsFromText } from '../../shared/ai/providers'
 import { isAllowedOllamaBaseUrl } from '../../shared/ai/ollama-url'
+import { normalizeOllamaInputLimit, OLLAMA_INPUT_LIMIT_OPTIONS } from '../../shared/ai/settings'
 import { isAllowedHttpBaseUrl } from '../../shared/ai/http-url'
 import { mergeOpenRouterLoginSettings } from '../../shared/ai/openrouter-settings'
 import { hitTestDocumentPage, renderDocumentPages } from './rhwp-viewer'
@@ -1195,10 +1196,23 @@ export default function App() {
               </label>
             )}
             {settings.provider === 'ollama' && (
-              <label className="field">Ollama 주소
-                <input value={settings.ollamaBaseUrl} onChange={(e) => setSettings({ ...settings, ollamaBaseUrl: e.target.value })} />
-                {!isAllowedOllamaBaseUrl(settings.ollamaBaseUrl) && <span className="muted">http:// 또는 https:// 주소만 사용할 수 있습니다.</span>}
-              </label>
+              <>
+                <label className="field">Ollama 주소
+                  <input value={settings.ollamaBaseUrl} onChange={(e) => setSettings({ ...settings, ollamaBaseUrl: e.target.value })} />
+                  {!isAllowedOllamaBaseUrl(settings.ollamaBaseUrl) && <span className="muted">http:// 또는 https:// 주소만 사용할 수 있습니다.</span>}
+                </label>
+                <label className="field">입력 한도(컨텍스트)
+                  <select
+                    value={String(normalizeOllamaInputLimit(settings.ollamaInputLimit))}
+                    onChange={(e) => setSettings({ ...settings, ollamaInputLimit: normalizeOllamaInputLimit(e.target.value) })}
+                  >
+                    {OLLAMA_INPUT_LIMIT_OPTIONS.map((option) => (
+                      <option key={String(option.value)} value={String(option.value)}>{option.label}</option>
+                    ))}
+                  </select>
+                  <span className="muted">한도를 늘리면 메모리와 시간이 더 듭니다. 모델이 지원하는 최대 컨텍스트를 넘지 않습니다.</span>
+                </label>
+              </>
             )}
             {settings.provider === 'openai-compat' && (
               <label className="field">Custom Base URL

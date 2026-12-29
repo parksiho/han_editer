@@ -25,6 +25,7 @@ import { listProviderModels, testProviderConnection } from '../shared/ai/connect
 import { attachReferenceDataToUserMessages, buildSystemPrompt } from '../shared/ai/prompt'
 import { PromptTemplateStore } from '../shared/ai/prompt-templates'
 import { validateOllamaBaseUrl } from '../shared/ai/ollama-url'
+import { mergeAiSettings, normalizeAiSettings } from '../shared/ai/settings'
 import { normalizeOpenAiCompatBaseUrl } from '../shared/ai/http-url'
 import { abortAllInFlight, registerInFlight, unregisterInFlight } from '../shared/ai/inflight'
 
@@ -164,10 +165,15 @@ function promptStore(): PromptTemplateStore {
   return new PromptTemplateStore(userDataPath('prompt-templates.json'))
 }
 
+function readSettingsFile(): Record<string, unknown> {
+  if (!existsSync(settingsPath())) return {}
+  const parsed = JSON.parse(readFileSync(settingsPath(), 'utf8')) as unknown
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {}
+}
+
 function loadSettings(): AiSettings {
   try {
-    if (!existsSync(settingsPath())) return { ...DEFAULT_AI_SETTINGS }
-    return { ...DEFAULT_AI_SETTINGS, ...(JSON.parse(readFileSync(settingsPath(), 'utf8')) as Partial<AiSettings>) }
+    return normalizeAiSettings(readSettingsFile())
   } catch {
     return { ...DEFAULT_AI_SETTINGS }
   }
@@ -175,12 +181,20 @@ function loadSettings(): AiSettings {
 
 function saveSettings(settings: AiSettings): void {
   mkdirSync(app.getPath('userData'), { recursive: true })
+  let current: Record<string, unknown> = {}
+  try {
+    current = readSettingsFile()
+  } catch {
+    current = {}
+  }
+  const merged = mergeAiSettings(current, settings)
   const next = {
-    ...settings,
-    ollamaBaseUrl: validateOllamaBaseUrl(settings.ollamaBaseUrl),
+    ...current,
+    ...merged,
+    ollamaBaseUrl: validateOllamaBaseUrl(merged.ollamaBaseUrl),
     customBaseUrl:
-      settings.provider === 'openai-compat' || settings.customBaseUrl?.trim()
-        ? normalizeOpenAiCompatBaseUrl(settings.customBaseUrl)
+      merged.provider === 'openai-compat' || merged.customBaseUrl?.trim()
+        ? normalizeOpenAiCompatBaseUrl(merged.customBaseUrl)
         : ''
   }
   writeFileSync(settingsPath(), JSON.stringify(next, null, 2), 'utf8')

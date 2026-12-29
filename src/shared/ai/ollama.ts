@@ -1,3 +1,4 @@
+import type { OllamaInputLimit } from '../types'
 import { PATCH_TOOLS } from './prompt'
 import { ollamaEndpoint } from './ollama-url'
 import { ProviderHttpError } from './provider-errors'
@@ -7,9 +8,16 @@ export const OLLAMA_ERROR_DETAIL_LIMIT = 180
 export const OLLAMA_SHOW_CONCURRENCY = 4
 export const OLLAMA_NUM_CTX_MIN = 4096
 export const OLLAMA_NUM_CTX_CAP = 32768
+export const OLLAMA_AUTO_NUM_CTX_CAP = 32768
+export const OLLAMA_NUM_CTX_STEPS = [4096, 8192, 16384, 32768, 65536, 131072] as const
 export const OLLAMA_CONTEXT_BASELINE = 32768
 export const OLLAMA_INPUT_BUDGET_BASELINE = 20000
 export const OLLAMA_OUTPUT_RESERVE_TOKENS = OLLAMA_CONTEXT_BASELINE - OLLAMA_INPUT_BUDGET_BASELINE
+export const OLLAMA_KOREAN_TOKENS_PER_CHAR = 0.8
+export const OLLAMA_ASCII_TOKENS_PER_CHAR = 0.35
+export const OLLAMA_RETRY_REFERENCE_RATIO = 0.5
+
+const autoNumCtxByModel = new Map<string, number>()
 
 export interface OllamaTagModel {
   name: string
@@ -154,12 +162,14 @@ export function parseOllamaContextLength(modelInfo: unknown): number | undefined
 
 export function estimateOllamaTokens(text: string): number {
   if (!text) return 0
-  let tokens = 0
+  let wide = 0
+  let ascii = 0
   for (const char of text) {
     const code = char.codePointAt(0) ?? 0
-    tokens += code > 0x7f ? 2 : 1
+    if (code > 0x7f) wide += 1
+    else ascii += 1
   }
-  return tokens
+  return Math.max(1, Math.ceil((wide * 16 + ascii * 7) / 20))
 }
 
 export function ollamaInputBudgetTokens(numCtx: number): number {
@@ -176,15 +186,54 @@ export function estimateOllamaInputTokens(messages: OllamaChatMessage[], toolsJs
   return total
 }
 
-export function chooseOllamaNumCtx(inputTokens: number, modelMaxContext?: number, loadedContext?: number): number {
-  const needed = Math.ceil((Math.max(0, inputTokens) * OLLAMA_CONTEXT_BASELINE) / OLLAMA_INPUT_BUDGET_BASELINE)
-  const rounded = Math.ceil(Math.max(needed, OLLAMA_NUM_CTX_MIN) / 1024) * 1024
-  const modelCap = modelMaxContext && modelMaxContext > 0 ? modelMaxContext : OLLAMA_NUM_CTX_CAP
+export function snapOllamaNumCtx(needed: number, cap: number): number {
+  const limit = Math.max(1, Math.floor(cap))
+  const target = Math.max(Math.ceil(needed), Math.min(OLLAMA_NUM_CTX_MIN, limit))
+  let lastStep = 0
+  for (const step of OLLAMA_NUM_CTX_STEPS) {
+    if (step > limit) break
+    lastStep = step
+    if (step >= target) return step
+  }
+  return Math.min(limit, Math.max(lastStep, target, Math.min(OLLAMA_NUM_CTX_MIN, limit)))
+}
+
+export function rememberOllamaAutoNumCtx(model: string, numCtx: number): void {
+  const key = canonicalOllamaModelName(model)
+  if (!key || !(numCtx > 0)) return
+  const previous = autoNumCtxByModel.get(key) ?? 0
+  if (numCtx > previous) autoNumCtxByModel.set(key, numCtx)
+}
+
+export function rememberedOllamaAutoNumCtx(model: string): number {
+  return autoNumCtxByModel.get(canonicalOllamaModelName(model)) ?? 0
+}
+
+export function resetOllamaAutoNumCtxMemory(): void {
+  autoNumCtxByModel.clear()
+}
+
+export function chooseOllamaNumCtx(
+  inputTokens: number,
+  modelMaxContext?: number,
+  loadedContext?: number,
+  options?: { inputLimit?: OllamaInputLimit; rememberedNumCtx?: number }
+): number {
+  const modelCap = modelMaxContext && modelMaxContext > 0 ? modelMaxContext : undefined
   const loaded = loadedContext && loadedContext > 0 ? loadedContext : 0
-  const cap = Math.min(Math.max(OLLAMA_NUM_CTX_CAP, loaded), modelCap)
-  const floor = Math.min(OLLAMA_NUM_CTX_MIN, cap)
-  const fitted = Math.max(floor, Math.min(rounded, cap))
-  if (loaded > fitted) return Math.min(loaded, modelCap)
+  const inputLimit = options?.inputLimit ?? 'auto'
+
+  if (inputLimit !== 'auto') {
+    const selected = modelCap ? Math.min(inputLimit, modelCap) : inputLimit
+    return Math.max(1, selected)
+  }
+
+  const needed = Math.ceil((Math.max(0, inputTokens) * OLLAMA_CONTEXT_BASELINE) / OLLAMA_INPUT_BUDGET_BASELINE)
+  const autoCap = modelCap ? Math.min(OLLAMA_AUTO_NUM_CTX_CAP, modelCap) : OLLAMA_AUTO_NUM_CTX_CAP
+  let fitted = snapOllamaNumCtx(needed, autoCap)
+  const remembered = options?.rememberedNumCtx && options.rememberedNumCtx > 0 ? options.rememberedNumCtx : 0
+  if (remembered > fitted) fitted = Math.max(fitted, snapOllamaNumCtx(remembered, autoCap))
+  if (loaded > fitted) return modelCap ? Math.min(loaded, modelCap) : loaded
   return fitted
 }
 

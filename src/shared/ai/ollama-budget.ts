@@ -1,5 +1,5 @@
 import { wrapReferenceData } from './prompt'
-import { estimateOllamaTokens, type OllamaChatMessage } from './ollama'
+import { estimateOllamaTokens, OLLAMA_RETRY_REFERENCE_RATIO, type OllamaChatMessage } from './ollama'
 
 export const OLLAMA_REFERENCE_TRUNCATION_NOTICE =
   '참고 자료가 입력 한도를 넘어 현재 질문과 관련 있는 일부만 사용했습니다.'
@@ -128,6 +128,57 @@ export function fitOllamaChatMessages(
     messages: fitted,
     truncatedReferences: Boolean(reference) && selected.truncated,
     truncatedHistory: keptHistory.length < history.length
+  }
+}
+
+function lastUserContent(messages: Array<{ role: string; content: string }>): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === 'user') return messages[i]?.content ?? ''
+  }
+  return ''
+}
+
+export function includedOllamaReferenceText(messages: Array<{ role: string; content: string }>): string {
+  return extractQuestionAndReference(lastUserContent(messages)).reference
+}
+
+export function reduceOllamaReferencesForRetry(
+  messages: OllamaChatMessage[],
+  fitted: FitOllamaChatResult,
+  inputBudgetTokens: number
+): FitOllamaChatResult | null {
+  const currentReference = includedOllamaReferenceText(fitted.messages)
+  if (!currentReference.trim()) return null
+
+  let budget = Math.max(0, Math.floor(inputBudgetTokens * OLLAMA_RETRY_REFERENCE_RATIO))
+  let reduced = fitOllamaChatMessages(messages, budget)
+  let reducedReference = includedOllamaReferenceText(reduced.messages)
+  while (reducedReference.length >= currentReference.length && budget > 256) {
+    budget = Math.floor(budget * OLLAMA_RETRY_REFERENCE_RATIO)
+    reduced = fitOllamaChatMessages(messages, budget)
+    reducedReference = includedOllamaReferenceText(reduced.messages)
+  }
+
+  if (reducedReference.length < currentReference.length) {
+    return {
+      ...reduced,
+      truncatedReferences: true
+    }
+  }
+
+  const clipped = currentReference.slice(0, Math.floor(currentReference.length * OLLAMA_RETRY_REFERENCE_RATIO)).trim()
+  if (!clipped || clipped.length >= currentReference.length) return null
+
+  const question = extractQuestionAndReference(lastUserContent(fitted.messages)).question
+  const wrapped = wrapReferenceData(clipped)
+  const nextMessages = fitted.messages.map((message, index, all) => {
+    const isLastUser = message.role === 'user' && all.slice(index + 1).every((item) => item.role !== 'user')
+    return isLastUser ? { ...message, content: `${question}\n\n${wrapped}` } : message
+  })
+  return {
+    messages: nextMessages,
+    truncatedReferences: true,
+    truncatedHistory: fitted.truncatedHistory
   }
 }
 

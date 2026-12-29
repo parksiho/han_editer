@@ -8,6 +8,7 @@ import {
   estimateOllamaInputTokens,
   fetchOllamaLoadedContext,
   fetchOllamaShow,
+  isOllamaContextOverflowError,
   isOllamaToolsUnsupportedError,
   koreanOllamaFailure,
   koreanOllamaStreamError,
@@ -18,9 +19,12 @@ import {
   ollamaInputBudgetTokens,
   ollamaPatchTools,
   parseOllamaToolArguments,
-  readOllamaErrorDetail
+  readOllamaErrorDetail,
+  rememberOllamaAutoNumCtx,
+  rememberedOllamaAutoNumCtx
 } from './ollama'
-import { fitOllamaChatMessages, OLLAMA_REFERENCE_TRUNCATION_NOTICE } from './ollama-budget'
+import { fitOllamaChatMessages, OLLAMA_REFERENCE_TRUNCATION_NOTICE, reduceOllamaReferencesForRetry } from './ollama-budget'
+import { normalizeOllamaInputLimit } from './settings'
 import { ProviderHttpError, toKoreanProviderError } from './provider-errors'
 import { safeFetch } from './safe-fetch'
 import { streamChatGptResponses } from './chatgpt-responses'
@@ -443,9 +447,14 @@ async function* streamOllama(
   const tools = ollamaPatchTools()
   const sendTools = modelSupportsTools(show?.capabilities) !== false
   const toolsJson = sendTools ? JSON.stringify(tools) : PATCH_JSON_FALLBACK_GUIDE
-  const numCtx = chooseOllamaNumCtx(estimateOllamaInputTokens(normalized, toolsJson), show?.contextLength, loadedContext)
+  const inputLimit = normalizeOllamaInputLimit(settings.ollamaInputLimit)
+  const numCtx = chooseOllamaNumCtx(estimateOllamaInputTokens(normalized, toolsJson), show?.contextLength, loadedContext, {
+    inputLimit,
+    rememberedNumCtx: inputLimit === 'auto' ? rememberedOllamaAutoNumCtx(model) : 0
+  })
+  if (inputLimit === 'auto') rememberOllamaAutoNumCtx(model, numCtx)
   const inputBudget = Math.max(512, ollamaInputBudgetTokens(numCtx) - estimateOllamaInputTokens([], toolsJson))
-  const fitted = fitOllamaChatMessages(normalized, inputBudget)
+  let fitted = fitOllamaChatMessages(normalized, inputBudget)
   if (fitted.truncatedReferences) yield { type: 'notice', text: OLLAMA_REFERENCE_TRUNCATION_NOTICE }
   const payload = (withTools: boolean): Record<string, unknown> => ({
     model,
@@ -455,15 +464,29 @@ async function* streamOllama(
     ...(withTools ? { tools } : {})
   })
 
-  let response = await postOllamaChat(settings.ollamaBaseUrl, payload(sendTools), signal)
+  let withTools = sendTools
+  let response = await postOllamaChat(settings.ollamaBaseUrl, payload(withTools), signal)
   onChunk?.()
   if (!response.ok) {
-    const detail = await readOllamaErrorDetail(response)
-    if (sendTools && response.status === 400 && isOllamaToolsUnsupportedError(detail)) {
+    let detail = await readOllamaErrorDetail(response)
+    if (withTools && response.status === 400 && isOllamaToolsUnsupportedError(detail)) {
+      withTools = false
       response = await postOllamaChat(settings.ollamaBaseUrl, payload(false), signal)
       onChunk?.()
-      if (!response.ok) await throwOllamaHttpError(response)
-    } else {
+      if (!response.ok) detail = await readOllamaErrorDetail(response)
+    }
+    if (!response.ok && response.status === 400 && isOllamaContextOverflowError(detail) && !signal.aborted) {
+      const reduced = reduceOllamaReferencesForRetry(normalized, fitted, inputBudget)
+      if (reduced) {
+        fitted = reduced
+        if (fitted.truncatedReferences) yield { type: 'notice', text: OLLAMA_REFERENCE_TRUNCATION_NOTICE }
+        response = await postOllamaChat(settings.ollamaBaseUrl, payload(withTools), signal)
+        onChunk?.()
+        if (!response.ok) await throwOllamaHttpError(response)
+      } else {
+        throw new ProviderHttpError(response.status, 'ollama', koreanOllamaFailure(response.status, detail))
+      }
+    } else if (!response.ok) {
       throw new ProviderHttpError(response.status, 'ollama', koreanOllamaFailure(response.status, detail))
     }
   }
