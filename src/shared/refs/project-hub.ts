@@ -5,7 +5,8 @@ import { extractBinDataImagesFromHwpx, extFromMimeType, formatBinDataImageList }
 import { extractHwpxReference, extractTextFromFile } from './extract-text'
 import { formatStructuredExtract } from './format-structure'
 import { assertSafeProjectId } from './path-guard'
-import { assertAllowedReferenceExt } from './allowed-formats'
+import { assertAllowedReferenceExt, isReferenceImageExt } from './allowed-formats'
+import { readUploadedImage } from './uploaded-image'
 
 function nowIso(): string {
   return new Date().toISOString()
@@ -71,6 +72,36 @@ export class ProjectHub {
     }
     this.save(project)
     return project
+  }
+
+  addReferenceImage(projectId: string, sourcePath: string): ReferenceImageMeta {
+    this.require(projectId)
+    const uploaded = readUploadedImage(sourcePath)
+    return this.addImage(projectId, uploaded.bytes, uploaded.mimeType, uploaded.name, 'upload')
+  }
+
+  async addReferenceSelection(projectId: string, sourcePath: string): Promise<void> {
+    if (isReferenceImageExt(sourcePath)) {
+      this.addReferenceImage(projectId, sourcePath)
+      return
+    }
+    await this.addReferenceFile(projectId, sourcePath)
+  }
+
+  async addReferenceSelections(
+    projectId: string,
+    sourcePaths: string[]
+  ): Promise<{ project: ProjectMeta; errors: string[] }> {
+    const errors: string[] = []
+    for (const sourcePath of sourcePaths) {
+      try {
+        await this.addReferenceSelection(projectId, sourcePath)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        errors.push(`${basename(sourcePath)}: ${message}`)
+      }
+    }
+    return { project: this.require(projectId), errors }
   }
 
   async addReferenceFile(projectId: string, sourcePath: string): Promise<ReferenceFileMeta> {

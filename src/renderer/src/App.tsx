@@ -495,8 +495,13 @@ export default function App() {
   async function addRefs() {
     try {
       const p = await ensureProject()
-      const next = await window.hanEditor.addProjectFiles(p.id)
-      setProject(next)
+      try {
+        const next = await window.hanEditor.addProjectFiles(p.id)
+        setProject(next)
+      } catch (error) {
+        setProject(await window.hanEditor.loadProject(p.id))
+        showError(error, '참고 파일을 추가하지 못했습니다.')
+      }
     } catch (error) {
       showError(error, '참고 파일을 추가하지 못했습니다.')
     }

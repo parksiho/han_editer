@@ -5,10 +5,12 @@ import JSZip from 'jszip'
 import { afterEach, describe, expect, it } from 'vitest'
 import { attachReferenceDataToUserMessages, wrapReferenceData } from '../src/shared/ai/prompt'
 import {
+  REFERENCE_DIALOG_EXTENSIONS,
   REFERENCE_FILE_DIALOG_FILTERS,
   REFERENCE_FILE_EXTENSIONS,
   REFERENCE_FILE_FORMAT_HINT,
-  isAllowedReferenceExt
+  isAllowedReferenceExt,
+  isReferenceImageExt
 } from '../src/shared/refs/allowed-formats'
 import {
   EXTRACTED_TEXT_TRUNCATION_MARK,
@@ -221,12 +223,16 @@ describe('PR11 xlsx/pptx reference formats', () => {
   it('keeps dialog filters, hub allow-list, and UI hint consistent', () => {
     expect(REFERENCE_FILE_EXTENSIONS).toContain('xlsx')
     expect(REFERENCE_FILE_EXTENSIONS).toContain('pptx')
-    expect(REFERENCE_FILE_DIALOG_FILTERS[0].extensions).toEqual([...REFERENCE_FILE_EXTENSIONS])
+    expect(REFERENCE_FILE_DIALOG_FILTERS[0].extensions).toEqual([...REFERENCE_DIALOG_EXTENSIONS])
+    expect(REFERENCE_FILE_DIALOG_FILTERS[0].extensions).toEqual(expect.arrayContaining(['png', 'PNG', 'jpg', 'JPG', 'jpeg', 'JPEG', 'gif', 'GIF', 'webp', 'WEBP']))
     expect(REFERENCE_FILE_FORMAT_HINT).toContain('XLSX')
     expect(REFERENCE_FILE_FORMAT_HINT).toContain('PPTX')
+    expect(REFERENCE_FILE_FORMAT_HINT).toContain('PNG')
     expect(isAllowedReferenceExt('.xlsx')).toBe(true)
     expect(isAllowedReferenceExt('deck.pptx')).toBe(true)
     expect(isAllowedReferenceExt('.exe')).toBe(false)
+    expect(isReferenceImageExt('Photo.PNG')).toBe(true)
+    expect(isReferenceImageExt('scan.JpG')).toBe(true)
   })
 
   it('resolves absolute OOXML relationship targets', () => {
@@ -358,5 +364,191 @@ describe('PR11 xlsx/pptx reference formats', () => {
     const project = hub.createProject('샘플')
     await expect(hub.addReferenceFile(project.id, bad)).rejects.toThrow('지원하지 않는 참고 파일 형식입니다')
     expect(hub.load(project.id)?.files).toHaveLength(0)
+  })
+})
+
+async function buildDateXlsx(options?: { date1904?: boolean; hugeStyles?: boolean }): Promise<Buffer> {
+  const styles = options?.hugeStyles
+    ? 'A'.repeat(MAX_OOXML_ENTRY_UNCOMPRESSED_BYTES + 2048)
+    : `<?xml version="1.0"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="4">
+    <numFmt numFmtId="164" formatCode="yyyy-mm-dd"/>
+    <numFmt numFmtId="165" formatCode="0.00"/>
+    <numFmt numFmtId="166" formatCode="&quot;yyyy-mm-dd&quot;"/>
+    <numFmt numFmtId="167" formatCode="[Red]#,##0"/>
+  </numFmts>
+  <cellXfs count="9">
+    <xf numFmtId="0"/>
+    <xf numFmtId="14"/>
+    <xf numFmtId="21"/>
+    <xf numFmtId="27"/>
+    <xf numFmtId="164"/>
+    <xf numFmtId="165"/>
+    <xf numFmtId="166"/>
+    <xf numFmtId="167"/>
+    <xf numFmtId="22"/>
+  </cellXfs>
+</styleSheet>`
+  const date1904 = options?.date1904 ? '<workbookPr date1904="1"/>' : ''
+  const serial = options?.date1904 ? '43831' : '45293'
+  return zipBytes({
+    'xl/workbook.xml': `<?xml version="1.0"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  ${date1904}
+  <sheets><sheet name="날짜" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`,
+    'xl/_rels/workbook.xml.rels': `<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>`,
+    'xl/styles.xml': styles,
+    'xl/worksheets/sheet1.xml': `<?xml version="1.0"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" s="1"><v>${serial}</v></c>
+      <c r="B1" s="1"><v>60</v></c>
+      <c r="C1" s="1"><v>61</v></c>
+      <c r="D1" s="2"><v>0.5</v></c>
+      <c r="E1" s="3"><v>${serial}</v></c>
+      <c r="F1" s="8"><v>${serial}.5</v></c>
+    </row>
+    <row r="2">
+      <c r="A2" s="4"><f>DATE(2024,1,2)</f><v>${serial}</v></c>
+      <c r="B2" s="5"><v>12.5</v></c>
+      <c r="C2" s="6"><v>${serial}</v></c>
+      <c r="D2" s="7"><v>1234</v></c>
+      <c r="E2" t="d"><v>2024-05-06T15:04:05Z</v></c>
+    </row>
+  </sheetData>
+</worksheet>`
+  })
+}
+
+describe('PR11 P1 xlsx date formats', () => {
+  it('converts built-in, East Asian, custom date formats and keeps plain numbers', async () => {
+    const text = await extractXlsxText(await buildDateXlsx())
+    expect(text).toContain('2024-01-02')
+    expect(text).toContain('1900-02-29')
+    expect(text).toContain('1900-03-01')
+    expect(text).toContain('12:00:00')
+    expect(text).toContain('2024-01-02 12:00:00')
+    expect(text).toContain('12.5')
+    expect(text).toContain('45293')
+    expect(text).toContain('1234')
+    expect(text).toContain('2024-05-06 15:04:05')
+    expect(text).not.toContain('2024-05-06T15:04:05Z')
+  })
+
+  it('uses the 1904 date system when workbookPr date1904 is set', async () => {
+    const text = await extractXlsxText(await buildDateXlsx({ date1904: true }))
+    expect(text).toContain('2024-01-02')
+    expect(text).not.toMatch(/(^|\t)45293(\t|$)/)
+  })
+
+  it('reads styles.xml within the existing zip bomb limits', async () => {
+    await expect(extractXlsxText(await buildDateXlsx({ hugeStyles: true }))).rejects.toThrow(ZIP_BOMB_ERROR)
+  })
+})
+
+describe('PR11 P1 xlsx column bounds and streaming limits', () => {
+  it('keeps short gaps, labels far cells, and ignores out-of-range addresses safely', async () => {
+    const bytes = await zipBytes({
+      'xl/workbook.xml': `<?xml version="1.0"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="열" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`,
+      'xl/_rels/workbook.xml.rels': `<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>`,
+      'xl/worksheets/sheet1.xml': `<?xml version="1.0"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>왼쪽</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>짧은칸</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="inlineStr"><is><t>한칸</t></is></c>
+    </row>
+    <row r="3">
+      <c r="A3" t="inlineStr"><is><t>시작</t></is></c>
+      <c r="XFD3" t="inlineStr"><is><t>멀리</t></is></c>
+      <c r="XFE3" t="inlineStr"><is><t>범위밖</t></is></c>
+    </row>
+  </sheetData>
+</worksheet>`
+    })
+    const text = await extractXlsxText(bytes)
+    expect(text).toContain('왼쪽\t\t짧은칸')
+    expect(text.split('\n')).toContain('한칸')
+    expect(text).toContain('[XFD3] 멀리')
+    expect(text).toContain('[XFE3] 범위밖')
+    expect(text).not.toMatch(/\t{40,}/)
+  })
+
+  it('stops at the extract cap and does not read later sheets', async () => {
+    const long = '가'.repeat(MAX_EXTRACTED_TEXT_CHARS + 80)
+    const bytes = await zipBytes({
+      'xl/workbook.xml': `<?xml version="1.0"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="긴시트" sheetId="1" r:id="rId1"/>
+    <sheet name="다음시트" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>`,
+      'xl/_rels/workbook.xml.rels': `<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/missing-sheet.xml"/>
+</Relationships>`,
+      'xl/worksheets/sheet1.xml': `<?xml version="1.0"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>${long}</t></is></c></row></sheetData>
+</worksheet>`
+    })
+    const text = await extractXlsxText(bytes)
+    expect(text.endsWith(EXTRACTED_TEXT_TRUNCATION_MARK)).toBe(true)
+    expect(text).not.toContain('다음시트')
+    expect(text.length).toBe(MAX_EXTRACTED_TEXT_CHARS + EXTRACTED_TEXT_TRUNCATION_MARK.length)
+  })
+})
+
+describe('PR11 reference image selection', () => {
+  it('adds image-only selections through the hub image list', async () => {
+    const dir = tempDir()
+    const pngPath = join(dir, 'diagram.PNG')
+    writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+    const hub = new ProjectHub(join(dir, 'hub'))
+    const project = hub.createProject('샘플')
+    const added = await hub.addReferenceSelections(project.id, [pngPath])
+    expect(added.errors).toEqual([])
+    expect(added.project.files).toHaveLength(0)
+    expect(added.project.images).toHaveLength(1)
+    expect(added.project.images[0].name).toBe('diagram.PNG')
+    expect(added.project.images[0].mimeType).toBe('image/png')
+    expect(added.project.images[0].source).toBe('upload')
+  })
+
+  it('routes mixed document and image selections and continues after a failed file', async () => {
+    const dir = tempDir()
+    const xlsxPath = join(dir, 'sample.xlsx')
+    const jpgPath = join(dir, 'photo.JpG')
+    const badPath = join(dir, 'notes.exe')
+    writeFileSync(xlsxPath, await buildSampleXlsx())
+    writeFileSync(jpgPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]))
+    writeFileSync(badPath, 'nope')
+    const hub = new ProjectHub(join(dir, 'hub'))
+    const project = hub.createProject('샘플')
+    const added = await hub.addReferenceSelections(project.id, [xlsxPath, badPath, jpgPath])
+    expect(added.project.files.map((f) => f.ext)).toEqual(['.xlsx'])
+    expect(added.project.images).toHaveLength(1)
+    expect(added.project.images[0].mimeType).toBe('image/jpeg')
+    expect(added.project.images[0].source).toBe('upload')
+    expect(hub.enabledContext(project.id)).toContain('굵은제목')
+    expect(added.errors.some((msg) => msg.includes('notes.exe'))).toBe(true)
   })
 })
