@@ -5,9 +5,9 @@ import { DiffNavigator, highlightColor } from '../../shared/diff/navigator'
 import { locateChangeRects, pageForChange, type PageLayoutSnapshot } from '../../shared/hwpx/change-layout'
 import { allSelected, diffText, filterSelectedOps, localProposalPreview } from '../../shared/diff/text-diff'
 import { extractPatchOpsFromText } from '../../shared/ai/providers'
-import { buildSystemPromptBundle, systemPromptTokenBudget } from '../../shared/ai/prompt'
 import {
   filterProposalOps,
+  noticeAfterProposalFilter,
   NO_DOCUMENT_CHANGES_NOTICE,
   TRUNCATED_OVERWRITE_NOTICE
 } from '../../shared/ai/proposal-filter'
@@ -45,7 +45,7 @@ import {
 } from '../../shared/ai/chat-ui'
 
 type ChatItem = ChatHistoryItem
-type Proposal = { ops: PatchOp[]; raw: string; baseRevision: number }
+type Proposal = { ops: PatchOp[]; raw: string; baseRevision: number; blockedOverwriteNodeIds: string[] }
 type InlineEditState = DirectEditTarget & { draft: string }
 type LastChatRequest = {
   messages: Array<{ role: 'user' | 'assistant'; content: string }>
@@ -154,6 +154,7 @@ export default function App() {
   const skipInlineBlurRef = useRef(false)
   const docRevisionRef = useRef(0)
   const streamBaseRevisionRef = useRef(0)
+  const blockedOverwriteRef = useRef<string[]>([])
   const currentBytesRef = useRef('')
   const pageLayoutsRef = useRef<PageLayoutSnapshot[]>([])
   const sectionXmlsRef = useRef<Map<number, string>>(new Map())
@@ -223,42 +224,48 @@ export default function App() {
     let cancelled = false
     void window.hanEditor.previewOps(proposal.ops).then((previews) => {
       if (cancelled) return
-      const question = lastRequestRef.current?.userText ?? ''
-      const truncatedNodeIds = index
-        ? buildSystemPromptBundle(index, index.formSlots, {
-            question,
-            tokenBudget: systemPromptTokenBudget(settings.provider)
-          }).truncatedNodeIds
-        : []
-      const filtered = filterProposalOps(proposal.ops, previews as PatchPreview[], truncatedNodeIds, index)
+      const filtered = filterProposalOps(
+        proposal.ops,
+        previews as PatchPreview[],
+        proposal.blockedOverwriteNodeIds,
+        index
+      )
+      const notice = noticeAfterProposalFilter(filtered.ops.length, filtered.droppedOverwrite)
       if (filtered.ops.length === 0) {
         setProposal(null)
         setProposalSelected([])
         setProposalPreviews([])
-        setStatus(NO_DOCUMENT_CHANGES_NOTICE)
-        setChatNotice(filtered.droppedOverwrite ? TRUNCATED_OVERWRITE_NOTICE : NO_DOCUMENT_CHANGES_NOTICE)
+        setStatus(notice || NO_DOCUMENT_CHANGES_NOTICE)
+        setChatNotice(notice)
         return
       }
       if (filtered.ops.length !== proposal.ops.length) {
         setProposal({ ...proposal, ops: filtered.ops })
         setProposalSelected(allSelected(filtered.ops.length))
         setProposalPreviews(filtered.previews)
-        if (filtered.droppedOverwrite) setChatNotice(TRUNCATED_OVERWRITE_NOTICE)
+        setChatNotice(notice)
+        if (notice) setStatus(notice)
+        else setStatus((prev) => (prev === NO_DOCUMENT_CHANGES_NOTICE || prev === TRUNCATED_OVERWRITE_NOTICE ? '패치 제안을 확인한 뒤 적용하십시오.' : prev))
         return
       }
       setProposalPreviews(previews as PatchPreview[])
+      setChatNotice((prev) => (prev === NO_DOCUMENT_CHANGES_NOTICE || prev === TRUNCATED_OVERWRITE_NOTICE ? notice : prev))
+      setStatus((prev) => (prev === NO_DOCUMENT_CHANGES_NOTICE ? '패치 제안을 확인한 뒤 적용하십시오.' : prev))
     }).catch(() => {
       if (!cancelled) setProposalPreviews(fallback)
     })
     return () => {
       cancelled = true
     }
-  }, [proposal, doc, index, settings.provider])
+  }, [proposal, doc, index])
 
   useEffect(() => {
     const off = window.hanEditor.onAiChunk((chunk) => {
       if (!acceptChunksRef.current) return
-      const c = chunk as { type: string; text?: string; error?: string; toolName?: string; toolArgs?: Record<string, unknown> }
+      const c = chunk as { type: string; text?: string; error?: string; toolName?: string; toolArgs?: Record<string, unknown>; blockedOverwriteNodeIds?: string[] }
+      if (c.type === 'prompt-meta') {
+        blockedOverwriteRef.current = Array.isArray(c.blockedOverwriteNodeIds) ? c.blockedOverwriteNodeIds : []
+      }
       if (c.type === 'notice' && c.text) {
         setChatNotice(c.text)
         setStatus(c.text)
@@ -270,7 +277,12 @@ export default function App() {
         const op = { type: c.toolName, ...(c.toolArgs ?? {}) } as PatchOp
         streamedOpsRef.current = [...streamedOpsRef.current, op]
         proposalFromStreamRef.current = true
-        setProposal({ ops: streamedOpsRef.current, raw: c.toolName, baseRevision: streamBaseRevisionRef.current })
+        setProposal({
+          ops: streamedOpsRef.current,
+          raw: c.toolName,
+          baseRevision: streamBaseRevisionRef.current,
+          blockedOverwriteNodeIds: blockedOverwriteRef.current
+        })
         setChat((prev) => markAssistantProposalNotice(prev))
       }
       if (c.type === 'error') {
@@ -549,13 +561,17 @@ export default function App() {
     setStreaming(true)
     streamedOpsRef.current = []
     proposalFromStreamRef.current = false
+    blockedOverwriteRef.current = []
     try {
-      await window.hanEditor.chat({
+      const chatResult = await window.hanEditor.chat({
         projectId: project?.id,
         presetId: presetId || undefined,
         migratePrior: lastRequestRef.current.migratePrior,
         messages: turn.requestMessages
-      })
+      }) as { blockedOverwriteNodeIds?: string[] } | boolean
+      if (chatResult && typeof chatResult === 'object' && Array.isArray(chatResult.blockedOverwriteNodeIds)) {
+        blockedOverwriteRef.current = chatResult.blockedOverwriteNodeIds
+      }
       if (streamGenRef.current !== gen) return
       acceptChunksRef.current = false
       setChat((prev) => {
@@ -571,7 +587,12 @@ export default function App() {
             return prev
           }
           proposalFromStreamRef.current = true
-          setProposal({ ops, raw: last?.content ?? '', baseRevision: streamBaseRevisionRef.current })
+          setProposal({
+            ops,
+            raw: last?.content ?? '',
+            baseRevision: streamBaseRevisionRef.current,
+            blockedOverwriteNodeIds: blockedOverwriteRef.current
+          })
           return markAssistantProposalNotice(prev)
         }
         return prev
@@ -617,18 +638,19 @@ export default function App() {
       showError(new Error('적용할 제안 항목을 하나 이상 선택하십시오.'), '선택 항목 없음')
       return
     }
-    const selectedPreviews = filterSelectedOps(proposalPreviews, proposalSelected)
-    const truncatedNodeIds = index
-      ? buildSystemPromptBundle(index, index.formSlots, {
-          question: lastRequestRef.current?.userText ?? '',
-          tokenBudget: systemPromptTokenBudget(settings.provider)
-        }).truncatedNodeIds
-      : []
-    const safe = filterProposalOps(selectedOps, selectedPreviews, truncatedNodeIds, index)
+    let selectedPreviews: PatchPreview[]
+    try {
+      selectedPreviews = (await window.hanEditor.previewOps(selectedOps)) as PatchPreview[]
+    } catch (error) {
+      showError(error, '패치 미리보기를 만들지 못했습니다.')
+      return
+    }
+    const safe = filterProposalOps(selectedOps, selectedPreviews, proposal.blockedOverwriteNodeIds, index)
     if (safe.ops.length === 0) {
       setProposal(null)
-      setStatus(NO_DOCUMENT_CHANGES_NOTICE)
-      setChatNotice(safe.droppedOverwrite ? TRUNCATED_OVERWRITE_NOTICE : NO_DOCUMENT_CHANGES_NOTICE)
+      const notice = noticeAfterProposalFilter(0, safe.droppedOverwrite)
+      setStatus(notice)
+      setChatNotice(notice)
       return
     }
     try {

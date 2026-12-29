@@ -34,12 +34,14 @@ export const BODY_PARAGRAPH_PROMPT_LIMIT = 40
 export const PROMPT_VALUE_CLIP = 160
 export const HEADER_CONTEXT_CLIP = 120
 export const SYSTEM_PROMPT_TOKEN_CAP = 12000
-export const OLLAMA_SYSTEM_PROMPT_TOKEN_CAP = 8000
+export const OLLAMA_INPUT_AFTER_TOOLS_TOKENS = 17400
 export const OLLAMA_DIALOGUE_RESERVE_TOKENS = 4000
+export const OLLAMA_SYSTEM_PROMPT_TOKEN_CAP = Math.min(8000, OLLAMA_INPUT_AFTER_TOOLS_TOKENS - OLLAMA_DIALOGUE_RESERVE_TOKENS)
 
 export interface PromptBuildResult {
   text: string
   truncatedNodeIds: string[]
+  blockedOverwriteNodeIds: string[]
 }
 
 export function systemPromptTokenBudget(provider: string): number {
@@ -174,24 +176,14 @@ export function buildSystemPromptBundle(
   const selectedParagraphs = selectPromptParagraphs(index?.paragraphs ?? [], question)
   const tokens = questionTokens(question)
 
-  const headerLines: string[] = []
-  const seenTables = new Set<string>()
-  for (const slot of selectedSlots) {
-    const tableId = tableIdFromSlot(slot)
-    if (seenTables.has(tableId)) continue
-    seenTables.add(tableId)
-    const headers = clipHeaderContext(slot.headerContext)
-    if (headers) headerLines.push(`- table ${tableId} | headers=${headers}`)
-  }
-
   type Candidate = {
     kind: 'slot' | 'paragraph'
     index: number
     score: number
     nodeId: string
+    currentText: string
     fullLine: string
     clippedLine: string
-    needsClip: boolean
   }
 
   const candidates: Candidate[] = [
@@ -202,9 +194,9 @@ export function buildSystemPromptBundle(
         index,
         score: scoreAgainstQuestion(`${slot.labelText} ${slot.currentText} ${slot.targetNodeId}`, tokens),
         nodeId: slot.targetNodeId,
+        currentText: slot.currentText,
         fullLine: formatSlotLine(slot, slot.currentText, false),
-        clippedLine: formatSlotLine(slot, clipped.text, true),
-        needsClip: clipped.truncated
+        clippedLine: formatSlotLine(slot, clipped.text, true)
       }
     }),
     ...selectedParagraphs.map((paragraph, index) => {
@@ -214,15 +206,40 @@ export function buildSystemPromptBundle(
         index: selectedSlots.length + index,
         score: scoreAgainstQuestion(`${paragraph.text} ${paragraph.nodeId}`, tokens),
         nodeId: paragraph.nodeId,
+        currentText: paragraph.text,
         fullLine: formatParagraphLine(paragraph.nodeId, paragraph.text, false),
-        clippedLine: formatParagraphLine(paragraph.nodeId, clipped.text, true),
-        needsClip: clipped.truncated
+        clippedLine: formatParagraphLine(paragraph.nodeId, clipped.text, true)
       }
     })
   ]
 
+  const instructionText = promptInstructionLines(options).join('\n')
+  let used = estimatePromptTokens(instructionText)
+  const headerCandidates: Array<{ line: string; score: number; index: number }> = []
+  const seenTables = new Set<string>()
+  selectedSlots.forEach((slot, index) => {
+    const tableId = tableIdFromSlot(slot)
+    if (seenTables.has(tableId)) return
+    seenTables.add(tableId)
+    const headers = clipHeaderContext(slot.headerContext)
+    if (!headers) return
+    headerCandidates.push({
+      line: `- table ${tableId} | headers=${headers}`,
+      score: scoreAgainstQuestion(`${headers} ${tableId}`, tokens),
+      index
+    })
+  })
+  const headerLines: string[] = []
+  for (const header of [...headerCandidates].sort((a, b) => b.score - a.score || a.index - b.index)) {
+    const cost = estimatePromptTokens(header.line) + 1
+    if (used + cost > tokenBudget) continue
+    headerLines.push(header.line)
+    used += cost
+  }
+  headerLines.sort((a, b) => a.localeCompare(b))
+
   const base = [
-    ...promptInstructionLines(options),
+    instructionText,
     '표 머리글:',
     headerLines.join('\n') || '(머리글 없음)',
     '사용 가능한 서식 슬롯:',
@@ -230,8 +247,7 @@ export function buildSystemPromptBundle(
     '사용 가능한 본문 문단:',
     '(문단 없음)'
   ].join('\n')
-
-  let used = estimatePromptTokens(base)
+  used = Math.max(used, estimatePromptTokens(base))
   const keptSlots: Array<{ index: number; line: string; nodeId: string; truncated: boolean }> = []
   const keptParagraphs: Array<{ index: number; line: string; nodeId: string; truncated: boolean }> = []
   const ranked = [...candidates].sort((a, b) => b.score - a.score || a.index - b.index)
@@ -257,18 +273,46 @@ export function buildSystemPromptBundle(
 
   keptSlots.sort((a, b) => a.index - b.index)
   keptParagraphs.sort((a, b) => a.index - b.index)
-  const truncatedNodeIds = [...keptSlots, ...keptParagraphs].filter((item) => item.truncated).map((item) => item.nodeId)
-  const text = [
-    ...promptInstructionLines(options),
-    '표 머리글:',
-    headerLines.join('\n') || '(머리글 없음)',
-    '사용 가능한 서식 슬롯:',
-    keptSlots.map((item) => item.line).join('\n') || '(슬롯 없음)',
-    '사용 가능한 본문 문단:',
-    keptParagraphs.map((item) => item.line).join('\n') || '(문단 없음)'
-  ].join('\n')
+  const assemble = (headers: string[], slotLines: string[], paragraphLines: string[]) =>
+    [
+      ...promptInstructionLines(options),
+      '표 머리글:',
+      headers.join('\n') || '(머리글 없음)',
+      '사용 가능한 서식 슬롯:',
+      slotLines.join('\n') || '(슬롯 없음)',
+      '사용 가능한 본문 문단:',
+      paragraphLines.join('\n') || '(문단 없음)'
+    ].join('\n')
 
-  return { text, truncatedNodeIds }
+  let text = assemble(
+    headerLines,
+    keptSlots.map((item) => item.line),
+    keptParagraphs.map((item) => item.line)
+  )
+  while (estimatePromptTokens(text) > tokenBudget && (keptParagraphs.length || keptSlots.length || headerLines.length)) {
+    if (keptParagraphs.length) keptParagraphs.pop()
+    else if (keptSlots.length) keptSlots.pop()
+    else headerLines.pop()
+    text = assemble(
+      headerLines,
+      keptSlots.map((item) => item.line),
+      keptParagraphs.map((item) => item.line)
+    )
+  }
+
+  const finalKeptIds = new Set([...keptSlots, ...keptParagraphs].map((item) => item.nodeId))
+  const finalTruncated = [...keptSlots, ...keptParagraphs].filter((item) => item.truncated).map((item) => item.nodeId)
+  const finalOmitted = [
+    ...slots.filter((slot) => !finalKeptIds.has(slot.targetNodeId) && slot.currentText.trim()).map((slot) => slot.targetNodeId),
+    ...(index?.paragraphs ?? [])
+      .filter((paragraph) => !paragraph.inHeaderFooter && !paragraph.cellNodeId && !finalKeptIds.has(paragraph.nodeId) && paragraph.text.trim())
+      .map((paragraph) => paragraph.nodeId)
+  ]
+  return {
+    text,
+    truncatedNodeIds: finalTruncated,
+    blockedOverwriteNodeIds: [...new Set([...finalTruncated, ...finalOmitted])]
+  }
 }
 
 function estimatePromptTokens(text: string): number {

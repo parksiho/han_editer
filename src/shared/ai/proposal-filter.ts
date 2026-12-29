@@ -12,18 +12,18 @@ export function isTextMutationOp(op: PatchOp): boolean {
 }
 
 export function resolveProposalNodeId(op: PatchOp, preview: PatchPreview | undefined, index: DocumentIndex | null): string {
-  if (preview?.nodeId) return preview.nodeId
   if (op.type === 'fill_table_cell') {
-    if (op.nodeId) return op.nodeId
-    if (index && op.label) {
+    if (preview?.nodeId && preview.nodeId !== op.label) return preview.nodeId
+    if (index) {
       try {
-        return resolveFormSlotTarget(index, { label: op.label })
+        return resolveFormSlotTarget(index, { nodeId: op.nodeId, label: op.label })
       } catch {
-        return op.label
+        return preview?.nodeId || op.nodeId || op.label || ''
       }
     }
-    return op.label ?? ''
+    return preview?.nodeId || op.nodeId || op.label || ''
   }
+  if (preview?.nodeId) return preview.nodeId
   if ('nodeId' in op && typeof op.nodeId === 'string') return op.nodeId
   if (op.type === 'insert_paragraph') return op.afterNodeId
   if (op.type === 'insert_image') return op.targetNodeId
@@ -35,7 +35,7 @@ export function resolveProposalNodeId(op: PatchOp, preview: PatchPreview | undef
 export function filterProposalOps(
   ops: PatchOp[],
   previews: PatchPreview[],
-  truncatedNodeIds: Iterable<string>,
+  blockedOverwriteNodeIds: Iterable<string>,
   index: DocumentIndex | null
 ): {
   ops: PatchOp[]
@@ -43,7 +43,7 @@ export function filterProposalOps(
   droppedNoOp: number
   droppedOverwrite: number
 } {
-  const truncated = new Set(truncatedNodeIds)
+  const truncated = new Set(blockedOverwriteNodeIds)
   const keptOps: PatchOp[] = []
   const keptPreviews: PatchPreview[] = []
   let droppedNoOp = 0
@@ -65,4 +65,12 @@ export function filterProposalOps(
   })
 
   return { ops: keptOps, previews: keptPreviews, droppedNoOp, droppedOverwrite }
+}
+
+export function noticeAfterProposalFilter(
+  keptCount: number,
+  droppedOverwrite: number
+): string {
+  if (keptCount > 0) return droppedOverwrite ? TRUNCATED_OVERWRITE_NOTICE : ''
+  return droppedOverwrite ? TRUNCATED_OVERWRITE_NOTICE : NO_DOCUMENT_CHANGES_NOTICE
 }

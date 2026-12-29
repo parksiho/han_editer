@@ -13,8 +13,16 @@ import {
 import { estimateOllamaTokens } from '../src/shared/ai/ollama'
 import {
   filterProposalOps,
+  noticeAfterProposalFilter,
   NO_DOCUMENT_CHANGES_NOTICE
 } from '../src/shared/ai/proposal-filter'
+import { localProposalPreview } from '../src/shared/diff/text-diff'
+import {
+  MIGRATE_PRIOR_DELIVERABLE_PRESET,
+  OLLAMA_DIALOGUE_RESERVE_TOKENS,
+  OLLAMA_INPUT_AFTER_TOOLS_TOKENS,
+  systemPromptTokenBudget
+} from '../src/shared/ai/prompt'
 import type { FormSlot, PatchOp, PatchPreview } from '../src/shared/types'
 
 const fixturePath = join(process.cwd(), 'tests/fixtures/sample-ems-deliverable.hwpx')
@@ -156,5 +164,115 @@ describe('PR16 review fixes', () => {
     const headerHits = bundle.text.split('headers=').length - 1
     expect(headerHits).toBe(1)
     expect(bundle.text).not.toContain(`headers=${slots[0]!.headerContext.join(' / ')} |`)
+  })
+
+  it('changes the blocked overwrite list when a preset or migrate guide is included', async () => {
+    const { index } = await loadFixture()
+    const slot = index.formSlots.find((item) => item.labelText === '주요 성과')!
+    const filledIndex = {
+      ...index,
+      formSlots: index.formSlots.map((item) =>
+        item.targetNodeId === slot.targetNodeId ? { ...item, currentText: '이미 적힌 주요 성과' } : item
+      )
+    }
+    const plain = buildSystemPromptBundle(filledIndex, filledIndex.formSlots, {
+      question: '주요 성과',
+      tokenBudget: 1400
+    })
+    const withPreset = buildSystemPromptBundle(filledIndex, filledIndex.formSlots, {
+      question: '주요 성과',
+      tokenBudget: 1400,
+      extraPreset: '가'.repeat(500),
+      migratePrior: true
+    })
+    expect(MIGRATE_PRIOR_DELIVERABLE_PRESET.length).toBeGreaterThan(20)
+    expect(plain.blockedOverwriteNodeIds).not.toContain(slot.targetNodeId)
+    expect(withPreset.blockedOverwriteNodeIds).toContain(slot.targetNodeId)
+  })
+
+  it('blocks overwrite of omitted non-empty targets and still allows empty cells', async () => {
+    const { bytes, pkg } = await loadFixture()
+    const history = new PatchHistory(pkg, bytes)
+    const filled = history.index().formSlots.find((item) => item.labelText === '주요 성과')!
+    const empty = history.index().formSlots.find((item) => item.labelText === '과제명')!
+    await history.applyTurn([{ type: 'fill_table_cell', nodeId: filled.targetNodeId, newText: '이미 적힌 주요 성과 본문' }])
+    const index = history.index()
+    const bundle = buildSystemPromptBundle(index, index.formSlots, {
+      question: '과제명만 채워 주세요.',
+      tokenBudget: 1120
+    })
+    expect(bundle.text).not.toContain('이미 적힌 주요 성과 본문')
+    expect(bundle.blockedOverwriteNodeIds).toContain(filled.targetNodeId)
+    expect(bundle.blockedOverwriteNodeIds).not.toContain(empty.targetNodeId)
+
+    const filtered = filterProposalOps(
+      [
+        { type: 'fill_table_cell', nodeId: filled.targetNodeId, newText: '덮어쓰면 안 됨' },
+        { type: 'fill_table_cell', nodeId: empty.targetNodeId, newText: '스마트공장 EMS 구축' }
+      ],
+      [
+        { op: { type: 'fill_table_cell', nodeId: filled.targetNodeId, newText: '덮어쓰면 안 됨' }, nodeId: filled.targetNodeId, before: '이미 적힌 주요 성과 본문', after: '덮어쓰면 안 됨' },
+        { op: { type: 'fill_table_cell', nodeId: empty.targetNodeId, newText: '스마트공장 EMS 구축' }, nodeId: empty.targetNodeId, before: '', after: '스마트공장 EMS 구축' }
+      ],
+      bundle.blockedOverwriteNodeIds,
+      index
+    )
+    expect(filtered.ops).toEqual([{ type: 'fill_table_cell', nodeId: empty.targetNodeId, newText: '스마트공장 EMS 구축' }])
+  })
+
+  it('uses real preview nodeIds so label fills and empty replacements are not misread', async () => {
+    const { bytes, pkg } = await loadFixture()
+    const history = new PatchHistory(pkg, bytes)
+    const slot = history.index().formSlots.find((item) => item.labelText === '과제명')!
+    await history.applyTurn([{ type: 'fill_table_cell', nodeId: slot.targetNodeId, newText: '기존 과제명' }])
+    const labelOp: PatchOp = { type: 'fill_table_cell', label: '과제명', newText: '덮어쓰기' }
+    const clearOp: PatchOp = { type: 'fill_table_cell', nodeId: slot.targetNodeId, newText: '' }
+    const local = [localProposalPreview(labelOp), localProposalPreview(clearOp)]
+    expect(local[0]?.nodeId).toBe('과제명')
+    expect(local[1]?.before).toBe('')
+
+    const realLabel = history.preview([labelOp])
+    const realClear = history.preview([clearOp])
+    expect(realLabel[0]?.nodeId).toBe(slot.targetNodeId)
+    expect(realClear[0]?.before).toBe('기존 과제명')
+    expect(realClear[0]?.after).toBe('')
+
+    const blocked = filterProposalOps([labelOp], [realLabel[0]!], [slot.targetNodeId], history.index())
+    expect(blocked.ops).toEqual([])
+    const cleared = filterProposalOps([clearOp], [realClear[0]!], [], history.index())
+    expect(cleared.ops).toEqual([clearOp])
+    const mistaken = filterProposalOps([clearOp], [local[1]!], [], history.index())
+    expect(mistaken.droppedNoOp).toBe(1)
+  })
+
+  it('clears a no-change notice when a later streamed proposal actually changes text', () => {
+    expect(noticeAfterProposalFilter(0, 0)).toBe(NO_DOCUMENT_CHANGES_NOTICE)
+    expect(noticeAfterProposalFilter(1, 0)).toBe('')
+    expect(noticeAfterProposalFilter(1, 1)).toMatch(/부분 수정/)
+  })
+
+  it('keeps many table headers inside the prompt budget and uses the dialogue reserve', async () => {
+    const { index } = await loadFixture()
+    const slots: FormSlot[] = Array.from({ length: 40 }, (_, i) => ({
+      slotId: `slot-${i}`,
+      labelNodeId: `sec0:tblord:${i}:r1c0`,
+      targetNodeId: `sec0:tblord:${i}:r1c1`,
+      labelText: `항목${i}`,
+      currentText: '',
+      headerContext: [`긴 머리글 ${'헤더'.repeat(30)} ${i}`],
+      rowAddr: 1,
+      colAddr: 1
+    }))
+    const bundle = buildSystemPromptBundle(
+      { ...index, formSlots: slots },
+      slots,
+      { question: '항목3을 채워 주세요.', tokenBudget: 1200 }
+    )
+    expect(estimateOllamaTokens(bundle.text)).toBeLessThanOrEqual(1200)
+    expect(bundle.text.split('headers=').length - 1).toBeLessThan(slots.length)
+    expect(systemPromptTokenBudget('ollama')).toBeLessThanOrEqual(
+      OLLAMA_INPUT_AFTER_TOOLS_TOKENS - OLLAMA_DIALOGUE_RESERVE_TOKENS
+    )
+    expect(OLLAMA_DIALOGUE_RESERVE_TOKENS).toBeGreaterThan(0)
   })
 })

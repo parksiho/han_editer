@@ -22,7 +22,7 @@ import { readUploadedImage } from '../shared/refs/uploaded-image'
 import { assertExtractPathAllowed, assertSafeProjectId } from '../shared/refs/path-guard'
 import { listOllamaModels, streamChat, type ChatMessage, type ProviderKeys } from '../shared/ai/providers'
 import { listProviderModels, testProviderConnection } from '../shared/ai/connection'
-import { attachReferenceDataToUserMessages, buildSystemPrompt, systemPromptTokenBudget } from '../shared/ai/prompt'
+import { attachReferenceDataToUserMessages, buildSystemPromptBundle, systemPromptTokenBudget } from '../shared/ai/prompt'
 import { PromptTemplateStore } from '../shared/ai/prompt-templates'
 import { validateOllamaBaseUrl } from '../shared/ai/ollama-url'
 import { mergeAiSettings, normalizeAiSettings } from '../shared/ai/settings'
@@ -678,17 +678,23 @@ ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; proj
   }
   let messages = [...payload.messages]
   const preset = payload.presetId ? promptStore().get(payload.presetId) : undefined
+  let blockedOverwriteNodeIds: string[] = []
   if (history) {
     const question = [...payload.messages].reverse().find((message) => message.role === 'user')?.content ?? ''
+    const prompt = buildSystemPromptBundle(history.index(), history.index().formSlots, {
+      extraPreset: preset?.body,
+      migratePrior: Boolean(payload.migratePrior),
+      question,
+      tokenBudget: systemPromptTokenBudget(settings.provider)
+    })
+    blockedOverwriteNodeIds = prompt.blockedOverwriteNodeIds
     messages.unshift({
       role: 'system',
-      content: buildSystemPrompt(history.index(), history.index().formSlots, {
-        extraPreset: preset?.body,
-        migratePrior: Boolean(payload.migratePrior),
-        question,
-        tokenBudget: systemPromptTokenBudget(settings.provider)
-      })
+      content: prompt.text
     })
+  }
+  if (!event.sender.isDestroyed()) {
+    event.sender.send('ai:chunk', { type: 'prompt-meta', blockedOverwriteNodeIds })
   }
   if (payload.projectId) {
     const parts = [hub().enabledContext(assertSafeProjectId(payload.projectId))]
@@ -709,7 +715,7 @@ ipcMain.handle('ai:chat', async (event, payload: { messages: ChatMessage[]; proj
     unregisterInFlight('ai:chat', controller)
     if (activeChat === controller) activeChat = null
   }
-  return true
+  return { ok: true, blockedOverwriteNodeIds }
 })
 
 ipcMain.handle('refs:extract', async (_e, filePath: string) => {
