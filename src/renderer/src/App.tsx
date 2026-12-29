@@ -10,12 +10,15 @@ import { mergeOpenRouterLoginSettings } from '../../shared/ai/openrouter-setting
 import { renderDocumentPages } from './rhwp-viewer'
 import {
   assistantBubbleText,
-  connectionSummary,
-  isAiProviderConnected,
-  shouldSubmitComposerKey
+  emptyChatUsageLabel,
+  hasRequiredAiCredentials,
+  markAssistantProposalNotice,
+  shouldSubmitComposerKey,
+  toProviderChatMessages,
+  type ChatHistoryItem
 } from '../../shared/ai/chat-ui'
 
-type ChatItem = { role: 'user' | 'assistant'; content: string }
+type ChatItem = ChatHistoryItem
 type Proposal = { ops: PatchOp[]; raw: string }
 type LastChatRequest = {
   messages: Array<{ role: 'user' | 'assistant'; content: string }>
@@ -184,6 +187,7 @@ export default function App() {
         streamedOpsRef.current = [...streamedOpsRef.current, op]
         proposalFromStreamRef.current = true
         setProposal({ ops: streamedOpsRef.current, raw: c.toolName })
+        setChat((prev) => markAssistantProposalNotice(prev))
       }
       if (c.type === 'error') {
         const message = c.error ?? 'AI 오류'
@@ -396,7 +400,7 @@ export default function App() {
     if (!overrideText && !retry) setDraft('')
     const history = retry
       ? (lastRequestRef.current?.messages ?? [])
-      : [...chatRef.current, { role: 'user' as const, content: userText }]
+      : [...toProviderChatMessages(chatRef.current), { role: 'user' as const, content: userText }]
     lastRequestRef.current = { messages: history, migratePrior: retry ? Boolean(lastRequestRef.current?.migratePrior) : migratePrior, userText }
     const gen = ++streamGenRef.current
     acceptChunksRef.current = true
@@ -422,6 +426,7 @@ export default function App() {
         if (ops.length) {
           proposalFromStreamRef.current = true
           setProposal({ ops, raw: last?.content ?? '' })
+          return markAssistantProposalNotice(prev)
         }
         return prev
       })
@@ -563,13 +568,13 @@ export default function App() {
     }))
   }, [changes, activeChange])
 
-  const aiConnected = isAiProviderConnected({
+  const aiCredentialsReady = hasRequiredAiCredentials({
     settings,
     keysPresent,
     chatgpt: chatgptStatus,
     openrouter: openrouterStatus
   })
-  const aiConnectionLabel = connectionSummary(settings)
+  const aiUsageLabel = emptyChatUsageLabel(settings)
 
   return (
     <div className="app" onPaste={(e) => {
@@ -744,14 +749,11 @@ export default function App() {
                 {chat.length === 0 && !proposal && (
                   <div className="chat-empty">
                     <p>아직 대화가 없습니다. 서식 작성을 지시해 보세요.</p>
-                    {aiConnected ? (
-                      <p className="muted">연결됨: {aiConnectionLabel}</p>
-                    ) : (
-                      <>
-                        <p className="muted">AI 연결이 없습니다. 설정에서 제공자와 모델을 연결해 주세요.</p>
-                        <button type="button" onClick={() => setSettingsOpen(true)}>AI 설정 열기</button>
-                      </>
+                    <p className="muted">{aiUsageLabel}</p>
+                    {!aiCredentialsReady && (
+                      <p className="muted">AI 연결이 없습니다. 설정에서 제공자와 모델을 연결해 주세요.</p>
                     )}
+                    <button type="button" onClick={() => setSettingsOpen(true)}>AI 설정 열기</button>
                   </div>
                 )}
                 {chat.map((m, i) => {
@@ -760,7 +762,7 @@ export default function App() {
                       content: m.content,
                       streaming,
                       isLast: i === chat.length - 1,
-                      hasProposal: Boolean(proposal)
+                      notice: m.notice
                     })
                     : { text: m.content, placeholder: false }
                   return (

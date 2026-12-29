@@ -7,6 +7,14 @@ export type ComposerKeyEvent = {
   keyCode?: number
 }
 
+export type ChatNotice = 'proposal-created'
+
+export type ChatHistoryItem = {
+  role: 'user' | 'assistant'
+  content: string
+  notice?: ChatNotice
+}
+
 export function shouldSubmitComposerKey(event: ComposerKeyEvent): boolean {
   if (event.key !== 'Enter' || event.shiftKey) return false
   if (event.isComposing || event.keyCode === 229) return false
@@ -17,14 +25,28 @@ export function assistantBubbleText(options: {
   content: string
   streaming: boolean
   isLast: boolean
-  hasProposal: boolean
+  notice?: ChatNotice
 }): { text: string; placeholder: boolean } {
   if (options.content.trim()) return { text: options.content, placeholder: false }
   if (options.streaming && options.isLast) return { text: '응답 중…', placeholder: true }
-  if (options.hasProposal) {
+  if (options.notice === 'proposal-created') {
     return { text: '패치 제안을 생성했습니다. 아래 카드에서 확인하세요.', placeholder: true }
   }
   return { text: '응답 내용이 없습니다.', placeholder: true }
+}
+
+export function markAssistantProposalNotice(messages: ChatHistoryItem[]): ChatHistoryItem[] {
+  const last = messages[messages.length - 1]
+  if (last?.role !== 'assistant' || last.content.trim() || last.notice === 'proposal-created') return messages
+  const next = [...messages]
+  next[next.length - 1] = { ...last, notice: 'proposal-created' }
+  return next
+}
+
+export function toProviderChatMessages(
+  messages: ChatHistoryItem[]
+): Array<{ role: 'user' | 'assistant'; content: string }> {
+  return messages.map(({ role, content }) => ({ role, content }))
 }
 
 const PROVIDER_LABELS: Record<AiSettings['provider'], string> = {
@@ -53,7 +75,7 @@ export function currentProviderModel(settings: AiSettings): string {
   return settings.openaiModel.trim()
 }
 
-export function isAiProviderConnected(input: {
+export function hasRequiredAiCredentials(input: {
   settings: AiSettings
   keysPresent: Record<string, boolean>
   chatgpt: Pick<ChatGptPublicStatus, 'signedIn' | 'planUsageEnabled'>
@@ -76,4 +98,8 @@ export function isAiProviderConnected(input: {
 export function connectionSummary(settings: AiSettings): string {
   const model = currentProviderModel(settings)
   return model ? `${providerLabel(settings.provider)} · ${model}` : providerLabel(settings.provider)
+}
+
+export function emptyChatUsageLabel(settings: AiSettings): string {
+  return `사용할 AI: ${connectionSummary(settings)}`
 }
