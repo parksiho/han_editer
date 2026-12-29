@@ -9,6 +9,24 @@ import { parseGrantedScopes } from './chatgpt-pkce'
 import { redactSecrets } from './chatgpt-redact'
 import { safeFetch } from './safe-fetch'
 
+const CHATGPT_AUTH_ORIGIN = 'https://auth.openai.com'
+
+export function assertOpenAiAuthEndpoint(value: string, label: string): string {
+  let parsed: URL
+  try {
+    parsed = new URL(value)
+  } catch {
+    throw new ChatGptOAuthError(`${label} URL이 올바르지 않습니다.`, 'invalid_discovery', 400)
+  }
+  if (parsed.username || parsed.password) {
+    throw new ChatGptOAuthError(`${label} URL에 자격 증명을 포함할 수 없습니다.`, 'invalid_discovery', 400)
+  }
+  if (parsed.origin !== CHATGPT_AUTH_ORIGIN) {
+    throw new ChatGptOAuthError(`${label} origin이 https://auth.openai.com 이 아닙니다.`, 'invalid_discovery', 400)
+  }
+  return parsed.toString()
+}
+
 export interface OpenIdConfiguration {
   issuer: string
   authorization_endpoint: string
@@ -78,10 +96,12 @@ export async function loadOpenIdConfiguration(fetchImpl: typeof fetch = safeFetc
   }
   return {
     issuer: json.issuer,
-    authorization_endpoint: json.authorization_endpoint,
-    token_endpoint: json.token_endpoint,
-    jwks_uri: json.jwks_uri,
+    authorization_endpoint: assertOpenAiAuthEndpoint(json.authorization_endpoint, 'authorization_endpoint'),
+    token_endpoint: assertOpenAiAuthEndpoint(json.token_endpoint, 'token_endpoint'),
+    jwks_uri: assertOpenAiAuthEndpoint(json.jwks_uri, 'jwks_uri'),
     revocation_endpoint: json.revocation_endpoint
+      ? assertOpenAiAuthEndpoint(json.revocation_endpoint, 'revocation_endpoint')
+      : undefined
   }
 }
 

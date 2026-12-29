@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { connect } from 'node:net'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -23,6 +24,7 @@ import { startLoopbackListener } from '../src/shared/ai/chatgpt-loopback'
 import { buildAuthorizationUrl, createAuthorizationAttempt, createPkcePair } from '../src/shared/ai/chatgpt-pkce'
 import { containsSecretMaterial, redactSecrets } from '../src/shared/ai/chatgpt-redact'
 import { buildChatGptResponsesBody } from '../src/shared/ai/chatgpt-responses'
+import { loadOpenIdConfiguration } from '../src/shared/ai/chatgpt-oauth'
 import { ChatGptSession } from '../src/shared/ai/chatgpt-session'
 import { ChatGptCredentialStore, type SecretBox, type TextFileStore } from '../src/shared/ai/chatgpt-store'
 import { listProviderModels, testProviderConnection } from '../src/shared/ai/connection'
@@ -101,6 +103,22 @@ async function collect(gen: AsyncGenerator<{ type: string; text?: string; toolNa
   const out: Array<{ type: string; text?: string; toolName?: string; toolArgs?: Record<string, unknown>; error?: string }> = []
   for await (const chunk of gen) out.push(chunk)
   return out
+}
+
+async function waitForPortClosed(port: number): Promise<void> {
+  const started = Date.now()
+  while (Date.now() - started < 1_000) {
+    const closed = await new Promise<boolean>((resolve) => {
+      const socket = connect({ host: '127.0.0.1', port }, () => {
+        socket.end()
+        resolve(false)
+      })
+      socket.on('error', () => resolve(true))
+    })
+    if (closed) return
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  throw new Error(`loopback port ${port} is still open`)
 }
 
 function discoveryDoc() {
@@ -501,5 +519,92 @@ describe('Sign in with ChatGPT OAuth, tokens, and Responses', () => {
     expect(json).not.toContain(REFRESH)
     expect(json).not.toContain('id-token-secret')
     expect(readFileSync(path, 'utf8')).not.toContain(ACCESS)
+  })
+
+  it('closes the loopback server on cancel, timeout, and openExternal failure without unhandled rejection', async () => {
+    const seen: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      seen.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const cancelled = await startLoopbackListener({ timeoutMs: 5_000, preferredPort: 0 })
+      const cancelResult = cancelled.result
+      await cancelled.close()
+      await expect(cancelResult).rejects.toThrow(/취소/)
+      await waitForPortClosed(cancelled.port)
+
+      const timed = await startLoopbackListener({ timeoutMs: 40, preferredPort: 0 })
+      await expect(timed.result).rejects.toThrow(/시간/)
+      await waitForPortClosed(timed.port)
+
+      const files = memoryFiles()
+      const store = new ChatGptCredentialStore('mem', files, xorBox())
+      let redirectUri = ''
+      const session = new ChatGptSession({
+        store,
+        openExternal: async () => {
+          throw new Error('browser failed')
+        },
+        startListener: async (options) => {
+          const listener = await startLoopbackListener({ ...options, preferredPort: 0 })
+          redirectUri = listener.redirectUri
+          return listener
+        }
+      })
+      await expect(session.signIn({ timeoutMs: 5_000 })).rejects.toThrow(/browser failed/)
+      expect(redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:/)
+      await waitForPortClosed(Number(new URL(redirectUri).port))
+
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(seen).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  it('rejects discovery endpoints whose origin is not https://auth.openai.com', async () => {
+    const valid = discoveryDoc()
+    await expect(
+      loadOpenIdConfiguration(async () =>
+        jsonResponse({
+          ...valid,
+          token_endpoint: 'https://evil.example/oauth/token'
+        })
+      )
+    ).rejects.toThrow(/token_endpoint/)
+
+    await expect(
+      loadOpenIdConfiguration(async () =>
+        jsonResponse({
+          ...valid,
+          jwks_uri: 'https://auth.openai.com.evil.example/.well-known/jwks.json'
+        })
+      )
+    ).rejects.toThrow(/jwks_uri/)
+
+    await expect(
+      loadOpenIdConfiguration(async () =>
+        jsonResponse({
+          ...valid,
+          authorization_endpoint: 'https://user:pass@auth.openai.com/api/accounts/authorize'
+        })
+      )
+    ).rejects.toThrow(/authorization_endpoint|자격 증명/)
+
+    await expect(
+      loadOpenIdConfiguration(async () =>
+        jsonResponse({
+          ...valid,
+          revocation_endpoint: 'http://auth.openai.com/oauth/revoke'
+        })
+      )
+    ).rejects.toThrow(/revocation_endpoint/)
+
+    const accepted = await loadOpenIdConfiguration(async () => jsonResponse(valid))
+    expect(new URL(accepted.token_endpoint).origin).toBe('https://auth.openai.com')
+    expect(new URL(accepted.jwks_uri).origin).toBe('https://auth.openai.com')
+    expect(new URL(accepted.authorization_endpoint).origin).toBe('https://auth.openai.com')
+    expect(new URL(accepted.revocation_endpoint ?? '').origin).toBe('https://auth.openai.com')
   })
 })

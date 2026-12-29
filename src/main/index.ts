@@ -1,5 +1,5 @@
 import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, safeStorage, shell, systemPreferences } from 'electron'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_AI_SETTINGS, HWP_VIEW_ONLY_NOTICE, SCREEN_PERMISSION_GUIDE, type AiSettings, type CapturePermissionStatus, type PatchOp } from '../shared/types'
@@ -57,7 +57,28 @@ const textFiles: TextFileStore = {
   },
   write(path, contents) {
     mkdirSync(app.getPath('userData'), { recursive: true })
-    writeFileSync(path, contents, { encoding: 'utf8', mode: 0o600 })
+    const tmp = `${path}.tmp.${process.pid}`
+    try {
+      const fd = openSync(tmp, 'w', 0o600)
+      try {
+        writeSync(fd, contents)
+        fsyncSync(fd)
+      } finally {
+        closeSync(fd)
+      }
+      chmodSync(tmp, 0o600)
+      renameSync(tmp, path)
+      chmodSync(path, 0o600)
+    } catch (error) {
+      if (existsSync(tmp)) {
+        try {
+          unlinkSync(tmp)
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      throw error
+    }
   }
 }
 

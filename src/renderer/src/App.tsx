@@ -274,6 +274,24 @@ export default function App() {
       if (result.status.signedIn && result.status.planUsageEnabled && !result.status.welcomeSeen) {
         setChatgptWelcomeOpen(true)
       }
+      if (result.status.signedIn && result.status.planUsageEnabled) {
+        const listed = await window.hanEditor.listModels({
+          settings: { ...settings, provider: 'chatgpt' },
+          keys
+        }) as { ok: boolean; models: string[]; error?: string }
+        if (!listed.ok) {
+          setModels([])
+          setModelListError(listed.error ?? '모델 목록을 가져오지 못했습니다. 모델 이름을 직접 입력해 주세요.')
+        } else {
+          setModels(listed.models)
+          setModelListError('')
+          if (!settings.chatgptModel.trim() && listed.models[0]) {
+            const next = { ...settings, provider: settings.provider === 'chatgpt' ? 'chatgpt' as const : settings.provider, chatgptModel: listed.models[0] }
+            setSettings(next)
+            await window.hanEditor.saveSettings({ settings: next, keys })
+          }
+        }
+      }
     } catch (error) {
       showError(error, 'ChatGPT 로그인에 실패했습니다.')
     } finally {

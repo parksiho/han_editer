@@ -117,16 +117,24 @@ export async function startLoopbackListener(options?: {
     else options.signal.addEventListener('abort', onAbort, { once: true })
   }
 
-  const close = async () => {
-    finish(Object.assign(new Error('ChatGPT 로그인이 취소되었습니다.'), { name: 'AbortError' }))
-    await new Promise<void>((resolve) => {
+  const closeServer = () =>
+    new Promise<void>((resolve) => {
       server.close(() => resolve())
     })
+
+  const close = async () => {
+    finish(Object.assign(new Error('ChatGPT 로그인이 취소되었습니다.'), { name: 'AbortError' }))
+    await closeServer()
   }
 
-  void result.finally(() => {
-    server.close()
-  })
+  void result.then(
+    () => {
+      void closeServer()
+    },
+    () => {
+      void closeServer()
+    }
+  )
 
   return {
     redirectUri: loopbackRedirectUri(port),

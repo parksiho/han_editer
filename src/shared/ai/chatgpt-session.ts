@@ -29,6 +29,7 @@ import {
   type AuthorizationAttempt
 } from './chatgpt-pkce'
 import { redactSecrets, redactUnknown } from './chatgpt-redact'
+import { safeFetch } from './safe-fetch'
 import type { ChatGptCredentialRecord, ChatGptCredentialStore, ChatGptPublicStatus } from './chatgpt-store'
 
 export interface ChatGptSessionDeps {
@@ -325,7 +326,7 @@ export class ChatGptSession {
   }
 
   private fetchImpl(): typeof fetch {
-    return this.deps.fetchImpl ?? (globalThis.fetch.bind(globalThis) as typeof fetch)
+    return this.deps.fetchImpl ?? (safeFetch as typeof fetch)
   }
 
   private now(): number {
