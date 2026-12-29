@@ -2,6 +2,7 @@ import type { AiProviderId, AiSettings } from '../types'
 import { CONNECTION_TIMEOUT_MS, MODEL_LIST_TIMEOUT_MS, createTimeoutController } from './abort'
 import { normalizeOpenAiCompatBaseUrl } from './http-url'
 import { validateOllamaBaseUrl } from './ollama-url'
+import { assertOllamaChatModel, listChatCapableOllamaModels } from './ollama'
 import { ProviderHttpError, toKoreanProviderError } from './provider-errors'
 import { safeFetch } from './safe-fetch'
 import type { ProviderKeys } from './providers'
@@ -147,6 +148,27 @@ export async function testProviderConnection(
         timeout.cleanup()
       }
     }
+    if (settings.provider === 'ollama') {
+      const timeout = createTimeoutController(CONNECTION_TIMEOUT_MS, signal)
+      try {
+        validateOllamaBaseUrl(settings.ollamaBaseUrl)
+        await assertOllamaChatModel(settings.ollamaBaseUrl, settings.ollamaModel, timeout.signal)
+        const latencyMs = Date.now() - started
+        return {
+          ok: true,
+          latencyMs,
+          status: 200,
+          message: `연결 성공 (${latencyMs}ms)`
+        }
+      } catch (error) {
+        if (timeout.timedOut()) {
+          throw new Error(toKoreanProviderError(error, settings.provider, { timedOut: true }))
+        }
+        throw new Error(toKoreanProviderError(error, settings.provider))
+      } finally {
+        timeout.cleanup()
+      }
+    }
     const response = await fetchProvider(settings, keys, CONNECTION_TIMEOUT_MS, 'test', signal)
     const latencyMs = Date.now() - started
     return {
@@ -184,6 +206,17 @@ export async function listProviderModels(
     if (settings.provider === 'openrouter') {
       const models = await listOpenRouterModelInfos(requireKey(keys.openrouter, 'OpenRouter'), signal)
       return { ok: true, models: models.map((model) => model.id) }
+    }
+    if (settings.provider === 'ollama') {
+      const timeout = createTimeoutController(MODEL_LIST_TIMEOUT_MS, signal)
+      try {
+        const models = await listChatCapableOllamaModels(settings.ollamaBaseUrl, timeout.signal)
+        return { ok: true, models }
+      } catch (error) {
+        throw new Error(toKoreanProviderError(error, 'ollama', { timedOut: timeout.timedOut() }))
+      } finally {
+        timeout.cleanup()
+      }
     }
     const response = await fetchProvider(settings, keys, MODEL_LIST_TIMEOUT_MS, 'models', signal)
     const json = (await response.json()) as unknown

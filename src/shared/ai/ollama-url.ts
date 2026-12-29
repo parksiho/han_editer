@@ -21,3 +21,9 @@ export function validateOllamaBaseUrl(raw: string | undefined | null): string {
 export function isAllowedOllamaBaseUrl(raw: string | undefined | null): boolean {
   return isAllowedHttpBaseUrl(raw, { label: 'Ollama', fallback: DEFAULT_OLLAMA_BASE_URL })
 }
+
+/** Strip a trailing `/api` so `http://localhost:11434/api` does not become `/api/api/chat`. */
+export function ollamaEndpoint(baseUrl: string, path: `/api/${string}`): string {
+  const base = validateOllamaBaseUrl(baseUrl).replace(/\/api$/i, '')
+  return `${base}${path}`
+}

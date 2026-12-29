@@ -1,0 +1,298 @@
+import { PATCH_TOOLS } from './prompt'
+import { ollamaEndpoint } from './ollama-url'
+import { ProviderHttpError } from './provider-errors'
+import { safeFetch } from './safe-fetch'
+
+export const OLLAMA_ERROR_DETAIL_LIMIT = 180
+export const OLLAMA_SHOW_CONCURRENCY = 4
+export const OLLAMA_NUM_CTX_MIN = 4096
+export const OLLAMA_NUM_CTX_CAP = 32768
+export const OLLAMA_OUTPUT_RESERVE_TOKENS = 2048
+
+export interface OllamaTagModel {
+  name: string
+  model?: string
+  capabilities?: string[]
+}
+
+export interface OllamaShowInfo {
+  capabilities?: string[]
+  contextLength?: number
+}
+
+export interface OllamaChatMessage {
+  role: string
+  content: string
+}
+
+export function clipOllamaErrorDetail(detail: string, limit = OLLAMA_ERROR_DETAIL_LIMIT): string {
+  const compact = detail.replace(/\s+/g, ' ').trim()
+  if (compact.length <= limit) return compact
+  return `${compact.slice(0, Math.max(0, limit - 1))}…`
+}
+
+export function extractOllamaErrorDetail(payload: unknown): string {
+  if (!payload || typeof payload !== 'object') return typeof payload === 'string' ? payload : ''
+  const error = (payload as { error?: unknown }).error
+  if (typeof error === 'string') return error
+  if (error && typeof error === 'object') {
+    const message = (error as { message?: unknown }).message
+    if (typeof message === 'string') return message
+  }
+  return ''
+}
+
+export async function readOllamaErrorDetail(response: Response): Promise<string> {
+  try {
+    const text = await response.text()
+    if (!text.trim()) return ''
+    try {
+      return extractOllamaErrorDetail(JSON.parse(text) as unknown) || text
+    } catch {
+      return text
+    }
+  } catch {
+    return ''
+  }
+}
+
+export function koreanOllamaFailure(status: number, detail: string): string {
+  const clipped = clipOllamaErrorDetail(detail)
+  const lower = clipped.toLowerCase()
+  if (/does not support chat/.test(lower)) {
+    return '선택한 Ollama 모델은 채팅을 지원하지 않습니다. 대화형 모델을 선택해 주세요.'
+  }
+  if (/model is required/.test(lower) || /모델 이름이 비어/.test(clipped)) {
+    return 'Ollama 모델 이름이 비어 있습니다. 채팅 가능한 모델을 선택해 주세요.'
+  }
+  if (/invalid model name/.test(lower)) {
+    return 'Ollama 모델 이름이 올바르지 않습니다. 앞뒤 공백 없이 정확한 모델 이름을 입력해 주세요.'
+  }
+  if (/not found/.test(lower) || status === 404) {
+    return clipped
+      ? `Ollama 모델을 서버에서 찾을 수 없습니다. 모델이 설치되어 있는지 확인해 주세요. (${clipped})`
+      : 'Ollama 모델을 서버에서 찾을 수 없습니다. 모델이 설치되어 있는지 확인해 주세요.'
+  }
+  if (/does not support tools/.test(lower)) {
+    return '선택한 Ollama 모델은 도구 호출을 지원하지 않습니다.'
+  }
+  if (status === 400) {
+    return clipped ? `Ollama 요청이 실패했습니다 (400). ${clipped}` : 'Ollama 요청이 실패했습니다 (400).'
+  }
+  if (status >= 500) {
+    return clipped
+      ? `Ollama 서버 오류가 발생했습니다 (${status}). ${clipped}`
+      : `Ollama 서버 오류가 발생했습니다 (${status}). 잠시 후 다시 시도해 주세요.`
+  }
+  return clipped ? `Ollama 요청이 실패했습니다 (${status}). ${clipped}` : `Ollama 요청이 실패했습니다 (${status}).`
+}
+
+export function koreanOllamaStreamError(detail: string): string {
+  const clipped = clipOllamaErrorDetail(detail)
+  if (!clipped) return 'Ollama 스트리밍 중 오류가 발생했습니다.'
+  const mapped = koreanOllamaFailure(400, clipped)
+  if (mapped !== `Ollama 요청이 실패했습니다 (400). ${clipped}` && mapped !== 'Ollama 요청이 실패했습니다 (400).') {
+    return mapped
+  }
+  return `Ollama 스트리밍 중 오류가 발생했습니다. ${clipped}`
+}
+
+export function isOllamaToolsUnsupportedError(detail: string): boolean {
+  return /does not support tools/i.test(detail)
+}
+
+export function normalizeOllamaModelName(raw: string | undefined | null): string {
+  return (raw ?? '').trim()
+}
+
+export function canonicalOllamaModelName(name: string): string {
+  const trimmed = normalizeOllamaModelName(name)
+  return trimmed.toLowerCase().endsWith(':latest') ? trimmed.slice(0, -':latest'.length) : trimmed
+}
+
+export function ollamaModelsMatch(left: string, right: string): boolean {
+  const a = canonicalOllamaModelName(left)
+  const b = canonicalOllamaModelName(right)
+  return Boolean(a) && a === b
+}
+
+export function capabilitiesKnown(capabilities: unknown): capabilities is string[] {
+  return Array.isArray(capabilities)
+}
+
+export function modelSupportsChat(capabilities: string[] | undefined): boolean | undefined {
+  if (!capabilitiesKnown(capabilities)) return undefined
+  return capabilities.includes('completion')
+}
+
+export function modelSupportsTools(capabilities: string[] | undefined): boolean | undefined {
+  if (!capabilitiesKnown(capabilities)) return undefined
+  return capabilities.includes('tools')
+}
+
+export function parseOllamaContextLength(modelInfo: unknown): number | undefined {
+  if (!modelInfo || typeof modelInfo !== 'object') return undefined
+  let max = 0
+  for (const [key, value] of Object.entries(modelInfo as Record<string, unknown>)) {
+    if (!key.endsWith('context_length') && key !== 'context_length') continue
+    const n = typeof value === 'number' ? value : Number(value)
+    if (Number.isFinite(n) && n > max) max = n
+  }
+  return max > 0 ? max : undefined
+}
+
+export function estimateOllamaTokens(text: string): number {
+  if (!text) return 0
+  const bytes = new TextEncoder().encode(text).length
+  return Math.max(text.length, Math.ceil(bytes / 2))
+}
+
+export function estimateOllamaInputTokens(messages: OllamaChatMessage[], toolsJson = ''): number {
+  let total = 16
+  for (const message of messages) {
+    total += 8 + estimateOllamaTokens(message.role) + estimateOllamaTokens(message.content)
+  }
+  if (toolsJson) total += estimateOllamaTokens(toolsJson)
+  return total
+}
+
+export function chooseOllamaNumCtx(inputTokens: number, modelMaxContext?: number): number {
+  const needed = Math.max(0, inputTokens) + OLLAMA_OUTPUT_RESERVE_TOKENS
+  const rounded = Math.ceil(needed / 1024) * 1024
+  const modelCap = modelMaxContext && modelMaxContext > 0 ? modelMaxContext : OLLAMA_NUM_CTX_CAP
+  const cap = Math.min(OLLAMA_NUM_CTX_CAP, modelCap)
+  const floor = Math.min(OLLAMA_NUM_CTX_MIN, cap)
+  return Math.max(floor, Math.min(rounded, cap))
+}
+
+export function ollamaPatchTools() {
+  return PATCH_TOOLS.map((tool) => ({ type: 'function' as const, function: tool }))
+}
+
+export function parseOllamaToolArguments(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>
+    } catch {
+      return {}
+    }
+  }
+  return {}
+}
+
+export function normalizeOllamaMessages(messages: OllamaChatMessage[]): Array<{ role: 'system' | 'user' | 'assistant'; content: string }> {
+  return messages
+    .map((message) => ({
+      role: message.role,
+      content: typeof message.content === 'string' ? message.content : String(message.content ?? '')
+    }))
+    .filter((message): message is { role: 'system' | 'user' | 'assistant'; content: string } =>
+      message.role === 'system' || message.role === 'user' || message.role === 'assistant'
+    )
+}
+
+export async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  mapper: (item: T, index: number) => Promise<R>,
+  signal?: AbortSignal
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const results = new Array<R>(items.length)
+  let next = 0
+  const workerCount = Math.max(1, Math.min(limit, items.length))
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (next < items.length) {
+        if (signal?.aborted) {
+          const error = new Error('Aborted')
+          error.name = 'AbortError'
+          throw error
+        }
+        const index = next++
+        results[index] = await mapper(items[index] as T, index)
+      }
+    })
+  )
+  return results
+}
+
+export async function fetchOllamaTags(baseUrl: string, signal?: AbortSignal): Promise<OllamaTagModel[]> {
+  const response = await safeFetch(ollamaEndpoint(baseUrl, '/api/tags'), { signal })
+  if (!response.ok) {
+    const detail = await readOllamaErrorDetail(response)
+    throw new ProviderHttpError(response.status, 'ollama', koreanOllamaFailure(response.status, detail))
+  }
+  const json = (await response.json()) as { models?: OllamaTagModel[] }
+  return json.models ?? []
+}
+
+export async function fetchOllamaShow(baseUrl: string, model: string, signal?: AbortSignal): Promise<OllamaShowInfo | null> {
+  try {
+    const response = await safeFetch(ollamaEndpoint(baseUrl, '/api/show'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({ model })
+    })
+    if (!response.ok) return null
+    const json = (await response.json()) as { capabilities?: unknown; model_info?: unknown }
+    return {
+      capabilities: capabilitiesKnown(json.capabilities) ? json.capabilities.map(String) : undefined,
+      contextLength: parseOllamaContextLength(json.model_info)
+    }
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error
+    return null
+  }
+}
+
+export async function resolveOllamaModelCapabilities(
+  baseUrl: string,
+  model: OllamaTagModel,
+  signal?: AbortSignal
+): Promise<string[] | undefined> {
+  if (capabilitiesKnown(model.capabilities)) return model.capabilities.map(String)
+  const shown = await fetchOllamaShow(baseUrl, model.name || model.model || '', signal)
+  return shown?.capabilities
+}
+
+export async function listChatCapableOllamaModels(baseUrl: string, signal?: AbortSignal): Promise<string[]> {
+  const models = await fetchOllamaTags(baseUrl, signal)
+  const resolved = await mapWithConcurrency(
+    models,
+    OLLAMA_SHOW_CONCURRENCY,
+    async (model) => {
+      const capabilities = await resolveOllamaModelCapabilities(baseUrl, model, signal)
+      return { name: model.name, capabilities }
+    },
+    signal
+  )
+  return resolved
+    .filter((model) => {
+      const chat = modelSupportsChat(model.capabilities)
+      return chat !== false
+    })
+    .map((model) => model.name)
+    .filter(Boolean)
+}
+
+export function findOllamaTagModel(models: OllamaTagModel[], selected: string): OllamaTagModel | undefined {
+  return models.find((model) => ollamaModelsMatch(model.name, selected) || ollamaModelsMatch(model.model ?? '', selected))
+}
+
+export async function assertOllamaChatModel(baseUrl: string, selectedModel: string, signal?: AbortSignal): Promise<void> {
+  const model = normalizeOllamaModelName(selectedModel)
+  if (!model) throw new Error('Ollama 모델 이름이 비어 있습니다. 채팅 가능한 모델을 선택해 주세요.')
+  const models = await fetchOllamaTags(baseUrl, signal)
+  const found = findOllamaTagModel(models, model)
+  if (!found) {
+    throw new Error(`선택한 Ollama 모델 '${model}'이 서버에 없습니다. 모델이 설치되어 있는지 확인해 주세요.`)
+  }
+  const capabilities = await resolveOllamaModelCapabilities(baseUrl, found, signal)
+  if (modelSupportsChat(capabilities) === false) {
+    throw new Error('선택한 Ollama 모델은 채팅을 지원하지 않습니다. 대화형 모델을 선택해 주세요.')
+  }
+}
