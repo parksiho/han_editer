@@ -10,6 +10,7 @@ import {
   type RhwpPageInfo,
   type RhwpTextRun
 } from '../../shared/hwpx/direct-edit'
+import type { PageLayoutSnapshot } from '../../shared/hwpx/change-layout'
 
 let ready: Promise<void> | null = null
 
@@ -32,6 +33,33 @@ export async function renderDocumentPages(bytes: Uint8Array): Promise<{ pageCoun
     const svgs: string[] = []
     for (let i = 0; i < pageCount; i++) svgs.push(sanitizeSvg(doc.renderPageSvg(i)))
     return { pageCount, svgs }
+  } finally {
+    doc.free()
+  }
+}
+
+export async function loadDocumentPageLayouts(bytes: Uint8Array): Promise<PageLayoutSnapshot[]> {
+  await ensureRhwp()
+  const doc = new HwpDocument(bytes)
+  try {
+    const pageCount = doc.pageCount()
+    const layouts: PageLayoutSnapshot[] = []
+    for (let page = 0; page < pageCount; page++) {
+      const pageInfo = parseRhwpJson<RhwpPageInfo>(doc.getPageInfo(page), {
+        pageIndex: page,
+        width: 0,
+        height: 0
+      })
+      const textLayout = parseRhwpJson<{ runs?: RhwpTextRun[] }>(doc.getPageTextLayout(page), { runs: [] })
+      const controlLayout = parseRhwpJson<{ controls?: RhwpControl[] }>(doc.getPageControlLayout(page), { controls: [] })
+      layouts.push({
+        page,
+        pageInfo,
+        textRuns: textLayout.runs ?? [],
+        controls: controlLayout.controls ?? []
+      })
+    }
+    return layouts
   } finally {
     doc.free()
   }

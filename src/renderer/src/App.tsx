@@ -1,14 +1,15 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { AiSettings, ChatGptPublicStatus, DocumentChange, DocumentIndex, OpenDocumentResult, OpenRouterPublicStatus, PatchOp, PatchPreview, ProjectMeta, PromptTemplate } from '../../shared/types'
 import { BUILTIN_PROMPT_PRESET_IDS, DEFAULT_AI_SETTINGS } from '../../shared/types'
-import { DiffNavigator, findTextPage, highlightColor } from '../../shared/diff/navigator'
+import { DiffNavigator, highlightColor } from '../../shared/diff/navigator'
+import { locateChangeRects, pageForChange, type PageLayoutSnapshot } from '../../shared/hwpx/change-layout'
 import { allSelected, diffText, filterSelectedOps, localProposalPreview } from '../../shared/diff/text-diff'
 import { extractPatchOpsFromText } from '../../shared/ai/providers'
 import { isAllowedOllamaBaseUrl } from '../../shared/ai/ollama-url'
 import { normalizeOllamaInputLimit, OLLAMA_INPUT_LIMIT_OPTIONS } from '../../shared/ai/settings'
 import { isAllowedHttpBaseUrl } from '../../shared/ai/http-url'
 import { mergeOpenRouterLoginSettings } from '../../shared/ai/openrouter-settings'
-import { hitTestDocumentPage, renderDocumentPages } from './rhwp-viewer'
+import { hitTestDocumentPage, loadDocumentPageLayouts, renderDocumentPages } from './rhwp-viewer'
 import {
   HWP_DIRECT_EDIT_NOTICE,
   STALE_AI_PROPOSAL_NOTICE,
@@ -82,6 +83,8 @@ export default function App() {
   const [doc, setDoc] = useState<OpenDocumentResult | null>(null)
   const [index, setIndex] = useState<DocumentIndex | null>(null)
   const [svgs, setSvgs] = useState<string[]>([])
+  const [pageLayouts, setPageLayouts] = useState<PageLayoutSnapshot[]>([])
+  const [sectionXmls, setSectionXmls] = useState<Map<number, string>>(new Map())
   const [page, setPage] = useState(0)
   const [zoom, setZoom] = useState(1)
   const [dirty, setDirty] = useState(false)
@@ -146,9 +149,15 @@ export default function App() {
   const docRevisionRef = useRef(0)
   const streamBaseRevisionRef = useRef(0)
   const currentBytesRef = useRef('')
+  const pageLayoutsRef = useRef<PageLayoutSnapshot[]>([])
+  const sectionXmlsRef = useRef<Map<number, string>>(new Map())
+  const indexRef = useRef<DocumentIndex | null>(null)
   chatRef.current = chat
   inlineEditRef.current = inlineEdit
   currentBytesRef.current = currentBytes
+  pageLayoutsRef.current = pageLayouts
+  sectionXmlsRef.current = sectionXmls
+  indexRef.current = index
 
   function showError(error: unknown, fallback: string) {
     const message = error instanceof Error ? error.message : fallback
@@ -275,8 +284,15 @@ export default function App() {
     const scrollTop = viewer?.scrollTop ?? 0
     const scrollLeft = viewer?.scrollLeft ?? 0
     const keptPage = page
-    const rendered = await renderDocumentPages(b64ToBytes(bytesBase64))
+    const bytes = b64ToBytes(bytesBase64)
+    const rendered = await renderDocumentPages(bytes)
+    const layouts = await loadDocumentPageLayouts(bytes)
+    const sections = await readHwpxSectionXmls(bytes)
     setSvgs(rendered.svgs)
+    setPageLayouts(layouts)
+    setSectionXmls(sections)
+    pageLayoutsRef.current = layouts
+    sectionXmlsRef.current = sections
     setPage(() => {
       const max = Math.max(0, rendered.pageCount - 1)
       return Math.min(keepView ? keptPage : keptPage, max)
@@ -304,6 +320,7 @@ export default function App() {
       if (!opened) return
       setDoc(opened)
       setIndex(opened.index)
+      indexRef.current = opened.index
       rememberBytes(opened.bytesBase64)
       setInlineEdit(null)
       docRevisionRef.current = 0
@@ -336,12 +353,14 @@ export default function App() {
     const snap = navRef.current.snapshot()
     setDiffLabel(snap.label)
     setActiveChange(snap.current)
-    if (!keepView && snap.current) setPage(findTextPage(svgs, snap.current.after || snap.current.before))
+    const locatedPage = pageForChange(pageLayoutsRef.current, sectionXmlsRef.current, indexRef.current, snap.current)
+    if (!keepView && locatedPage != null) setPage(locatedPage)
   }
 
   async function undo() {
     try {
       const res = await window.hanEditor.undo()
+      indexRef.current = res.index
       setIndex(res.index)
       setUndoCount(res.undoCount)
       setRedoCount(res.redoCount)
@@ -358,6 +377,7 @@ export default function App() {
   async function redo() {
     try {
       const res = await window.hanEditor.redo()
+      indexRef.current = res.index
       setIndex(res.index)
       setUndoCount(res.undoCount)
       setRedoCount(res.redoCount)
@@ -470,7 +490,8 @@ export default function App() {
     const snap = navRef.current.snapshot()
     setDiffLabel(snap.label)
     setActiveChange(change)
-    if (change) setPage(findTextPage(svgs, change.after || change.before))
+    const locatedPage = pageForChange(pageLayoutsRef.current, sectionXmlsRef.current, indexRef.current, change)
+    if (locatedPage != null) setPage(locatedPage)
   }
 
   async function sendChat(overrideText?: string, migratePrior = false, retry = false) {
@@ -568,6 +589,7 @@ export default function App() {
     }
     try {
       const res = await window.hanEditor.applyOps(selectedOps)
+      indexRef.current = res.index
       setIndex(res.index)
       setUndoCount(res.undoCount)
       setRedoCount(res.redoCount)
@@ -585,6 +607,7 @@ export default function App() {
     const hadProposal = Boolean(proposal)
     const wasStreaming = streaming
     const res = await window.hanEditor.applyOps([buildDirectEditOp(nodeId, newText)])
+    indexRef.current = res.index
     setIndex(res.index)
     setUndoCount(res.undoCount)
     setRedoCount(res.redoCount)
@@ -740,6 +763,7 @@ export default function App() {
         caption: image.name
       }
     ])
+    indexRef.current = res.index
     setIndex(res.index)
     setUndoCount(res.undoCount)
     setRedoCount(res.redoCount)
@@ -752,12 +776,14 @@ export default function App() {
   }
 
   const highlights = useMemo(() => {
-    return changes.map((change, i) => ({
-      change,
-      top: 48 + i * 36,
-      active: activeChange?.nodeId === change.nodeId
-    }))
-  }, [changes, activeChange])
+    return locateChangeRects(pageLayouts, sectionXmls, index, changes)
+      .filter((item) => item.page === page)
+      .map((item) => ({
+        change: item.change,
+        rect: item.rect,
+        active: activeChange?.nodeId === item.change.nodeId
+      }))
+  }, [changes, activeChange, pageLayouts, sectionXmls, index, page])
 
   const aiCredentialsReady = hasRequiredAiCredentials({
     settings,
@@ -826,9 +852,15 @@ export default function App() {
                 <div dangerouslySetInnerHTML={{ __html: currentSvg }} />
                 {highlights.map((h) => (
                   <div
-                    key={h.change.nodeId + h.top}
+                    key={`${h.change.nodeId}-${h.rect.x}-${h.rect.y}`}
                     className={`hl ${h.active ? 'active' : ''}`}
-                    style={{ top: h.top, background: highlightColor(h.change.kind) }}
+                    style={{
+                      left: h.rect.x,
+                      top: h.rect.y,
+                      width: h.rect.w,
+                      height: h.rect.h,
+                      background: highlightColor(h.change.kind)
+                    }}
                   />
                 ))}
                 {inlineEdit && (
