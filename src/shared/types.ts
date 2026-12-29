@@ -222,6 +222,8 @@ export interface OpenDocumentResult {
 
 export type AiProviderId = 'openai' | 'anthropic' | 'xai' | 'gemini' | 'ollama' | 'openai-compat' | 'chatgpt' | 'openrouter'
 
+export type OllamaInputLimit = 'auto' | 32768 | 65536 | 131072
+
 export interface AiSettings {
   provider: AiProviderId
   openaiModel: string
@@ -230,6 +232,7 @@ export interface AiSettings {
   geminiModel: string
   ollamaBaseUrl: string
   ollamaModel: string
+  ollamaInputLimit: OllamaInputLimit
   customBaseUrl: string
   customModel: string
   chatgptModel: string
@@ -348,6 +351,7 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   geminiModel: 'gemini-2.0-flash',
   ollamaBaseUrl: 'http://localhost:11434',
   ollamaModel: 'llama3.2',
+  ollamaInputLimit: 'auto',
   customBaseUrl: '',
   customModel: '',
   chatgptModel: '',
