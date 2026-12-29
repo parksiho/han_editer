@@ -49,6 +49,35 @@ export function toProviderChatMessages(
   return messages.map(({ role, content }) => ({ role, content }))
 }
 
+export function rollbackChatTurn(screenChat: ChatHistoryItem[]): ChatHistoryItem[] {
+  const next = [...screenChat]
+  if (next[next.length - 1]?.role === 'assistant') next.pop()
+  return next
+}
+
+export function beginChatTurn(input: {
+  screenChat: ChatHistoryItem[]
+  userText: string
+  retry: boolean
+  retryRequestMessages?: Array<{ role: 'user' | 'assistant'; content: string }>
+}): {
+  screenChat: ChatHistoryItem[]
+  requestMessages: Array<{ role: 'user' | 'assistant'; content: string }>
+} {
+  if (input.retry) {
+    const restored = rollbackChatTurn(input.screenChat)
+    return {
+      screenChat: [...restored, { role: 'assistant', content: '' }],
+      requestMessages: input.retryRequestMessages ?? toProviderChatMessages(restored)
+    }
+  }
+  const userMessage = { role: 'user' as const, content: input.userText }
+  return {
+    screenChat: [...input.screenChat, userMessage, { role: 'assistant', content: '' }],
+    requestMessages: [...toProviderChatMessages(input.screenChat), userMessage]
+  }
+}
+
 const PROVIDER_LABELS: Record<AiSettings['provider'], string> = {
   openai: 'OpenAI',
   anthropic: 'Anthropic',

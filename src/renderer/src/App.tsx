@@ -10,11 +10,12 @@ import { mergeOpenRouterLoginSettings } from '../../shared/ai/openrouter-setting
 import { renderDocumentPages } from './rhwp-viewer'
 import {
   assistantBubbleText,
+  beginChatTurn,
   emptyChatUsageLabel,
   hasRequiredAiCredentials,
   markAssistantProposalNotice,
+  rollbackChatTurn,
   shouldSubmitComposerKey,
-  toProviderChatMessages,
   type ChatHistoryItem
 } from '../../shared/ai/chat-ui'
 
@@ -203,12 +204,7 @@ export default function App() {
   function rollbackFailedStream(message: string) {
     acceptChunksRef.current = false
     streamGenRef.current += 1
-    setChat((prev) => {
-      const next = [...prev]
-      const last = next[next.length - 1]
-      if (last?.role === 'assistant') next.pop()
-      return next
-    })
+    setChat((prev) => rollbackChatTurn(prev))
     streamedOpsRef.current = []
     if (proposalFromStreamRef.current) {
       setProposal(null)
@@ -398,15 +394,22 @@ export default function App() {
     const userText = (retry ? lastRequestRef.current?.userText : overrideText ?? draft)?.trim() ?? ''
     if (!userText || streaming) return
     if (!overrideText && !retry) setDraft('')
-    const history = retry
-      ? (lastRequestRef.current?.messages ?? [])
-      : [...toProviderChatMessages(chatRef.current), { role: 'user' as const, content: userText }]
-    lastRequestRef.current = { messages: history, migratePrior: retry ? Boolean(lastRequestRef.current?.migratePrior) : migratePrior, userText }
+    const turn = beginChatTurn({
+      screenChat: chatRef.current,
+      userText,
+      retry,
+      retryRequestMessages: retry ? lastRequestRef.current?.messages : undefined
+    })
+    lastRequestRef.current = {
+      messages: turn.requestMessages,
+      migratePrior: retry ? Boolean(lastRequestRef.current?.migratePrior) : migratePrior,
+      userText
+    }
     const gen = ++streamGenRef.current
     acceptChunksRef.current = true
     setChatError('')
     setCanRetry(false)
-    setChat([...history, { role: 'assistant', content: '' }])
+    setChat(turn.screenChat)
     setStreaming(true)
     streamedOpsRef.current = []
     proposalFromStreamRef.current = false
@@ -415,7 +418,7 @@ export default function App() {
         projectId: project?.id,
         presetId: presetId || undefined,
         migratePrior: lastRequestRef.current.migratePrior,
-        messages: history
+        messages: turn.requestMessages
       })
       if (streamGenRef.current !== gen) return
       acceptChunksRef.current = false
