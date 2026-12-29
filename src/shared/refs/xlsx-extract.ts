@@ -166,21 +166,26 @@ function extractSheetRowsStreaming(
       const ref = attr(cell, 'r')
       const parsed = ref ? columnIndexFromRef(ref) : nextCol
       if (parsed == null) {
+        const text = cellText(cell, shared, styles)
+        if (text === '') continue
         placed.push({
           col: Math.min(nextCol, MAX_EXCEL_COLUMNS - 1),
           ref: ref || `${columnLetters(Math.min(nextCol, MAX_EXCEL_COLUMNS - 1))}${attr(row, 'r') || ''}`,
-          text: cellText(cell, shared, styles),
+          text,
           forceLabel: true
         })
         continue
       }
+      const text = cellText(cell, shared, styles)
+      nextCol = parsed + 1
+      if (text === '') continue
       placed.push({
         col: parsed,
         ref: ref || `${columnLetters(parsed)}${attr(row, 'r') || ''}`,
-        text: cellText(cell, shared, styles)
+        text
       })
-      nextCol = parsed + 1
     }
+    if (placed.length === 0) continue
     const line = formatSparseRow(placed)
     sawRow = true
     if (!appendBudget(budget, `\n${line}`)) return false
