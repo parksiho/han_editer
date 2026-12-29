@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { AiSettings, ChatGptPublicStatus, DocumentChange, DocumentIndex, OpenDocumentResult, OpenRouterPublicStatus, PatchOp, PatchPreview, ProjectMeta, PromptTemplate } from '../../shared/types'
 import { BUILTIN_PROMPT_PRESET_IDS, DEFAULT_AI_SETTINGS } from '../../shared/types'
 import { DiffNavigator, findTextPage, highlightColor } from '../../shared/diff/navigator'
@@ -155,6 +155,15 @@ export default function App() {
 
   const currentSvg = svgs[page] ?? ''
 
+  function resizeInlineEditor(el: HTMLTextAreaElement | null, target: InlineEditState | null) {
+    if (!el || !target) return
+    el.style.height = 'auto'
+    const maxHeight = Math.max(36, target.pageHeight - target.cursorRect.y - 4)
+    const next = Math.min(Math.max(el.scrollHeight, target.cursorRect.h), maxHeight)
+    el.style.height = `${next}px`
+    el.style.overflowY = el.scrollHeight > maxHeight ? 'auto' : 'hidden'
+  }
+
   useEffect(() => {
     window.hanEditor.getSettings().then((res: { settings: AiSettings; keysPresent?: Record<string, boolean>; chatgpt?: ChatGptPublicStatus; openrouter?: OpenRouterPublicStatus }) => {
       setSettings(res.settings)
@@ -172,6 +181,10 @@ export default function App() {
   useEffect(() => {
     void window.hanEditor.setDirty(dirty)
   }, [dirty])
+
+  useLayoutEffect(() => {
+    resizeInlineEditor(inlineInputRef.current, inlineEdit)
+  }, [inlineEdit])
 
   useEffect(() => {
     const log = chatLogRef.current
@@ -825,11 +838,14 @@ export default function App() {
                     style={{
                       left: inlineEdit.cursorRect.x,
                       top: inlineEdit.cursorRect.y,
-                      width: Math.max(inlineEdit.cursorRect.w, 160),
-                      minHeight: Math.max(inlineEdit.cursorRect.h, 28)
+                      width: inlineEdit.cursorRect.w,
+                      height: inlineEdit.cursorRect.h
                     }}
                     onClick={(e) => e.stopPropagation()}
-                    onChange={(e) => setInlineEdit((cur) => (cur ? { ...cur, draft: e.target.value } : cur))}
+                    onChange={(e) => {
+                      const draft = e.target.value
+                      setInlineEdit((cur) => (cur ? { ...cur, draft } : cur))
+                    }}
                     onKeyDown={(e) => {
                       const action = inlineEditKeyAction({
                         key: e.key,

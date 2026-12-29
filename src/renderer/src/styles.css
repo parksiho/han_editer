@@ -45,14 +45,16 @@ button { cursor: pointer; }
 .inline-edit {
   position: absolute;
   z-index: 5;
-  min-width: 160px;
-  max-width: 420px;
+  box-sizing: border-box;
   padding: 4px 6px;
   border: 2px solid #1f4e79;
   border-radius: 4px;
   background: #fffef6;
   color: #1f2933;
-  resize: both;
+  resize: none;
+  overflow: hidden;
+  line-height: 1.35;
+  white-space: pre-wrap;
   box-shadow: 0 4px 14px rgba(31, 78, 121, 0.18);
 }
 .hl { position: absolute; left: 8%; right: 8%; height: 28px; pointer-events: none; border-radius: 4px; }

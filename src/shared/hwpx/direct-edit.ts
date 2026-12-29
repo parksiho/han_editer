@@ -121,6 +121,8 @@ export interface RhwpPageInfo {
   width: number
   height: number
   sectionIndex?: number
+  bodyLeft?: number
+  bodyRight?: number
   headerArea?: PageRectLike
   footerArea?: PageRectLike
 }
@@ -159,7 +161,12 @@ export interface DirectEditTarget {
   kind: 'paragraph' | 'cell-paragraph' | 'header' | 'footer'
   cellNodeId?: string
   cursorRect: PageRect
+  pageWidth: number
+  pageHeight: number
 }
+
+export const INLINE_EDIT_MIN_WIDTH = 180
+export const INLINE_EDIT_MIN_HEIGHT = 36
 
 export type DirectEditResolveResult =
   | { ok: true; target: DirectEditTarget }
@@ -252,9 +259,84 @@ function areaRect(area: PageRectLike | undefined): PageRect | null {
   return { x: area.x, y: area.y, w: area.width, h: area.height }
 }
 
-function cursorToRect(cursor: RhwpCursorRect | undefined, fallback: PageRect): PageRect {
-  if (!cursor || !Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) return fallback
-  return { x: cursor.x, y: cursor.y, w: Math.max(fallback.w, 24), h: Math.max(cursor.height || fallback.h, 16) }
+function unionRects(rects: PageRect[]): PageRect | null {
+  if (rects.length === 0) return null
+  const x = Math.min(...rects.map((rect) => rect.x))
+  const y = Math.min(...rects.map((rect) => rect.y))
+  const right = Math.max(...rects.map((rect) => rect.x + rect.w))
+  const bottom = Math.max(...rects.map((rect) => rect.y + rect.h))
+  return { x, y, w: Math.max(right - x, 2), h: Math.max(bottom - y, 2) }
+}
+
+export function fitEditorRect(
+  layout: PageRect,
+  page: { width: number; height: number },
+  options?: { minWidth?: number; minHeight?: number }
+): PageRect {
+  const pageWidth = Math.max(page.width, 1)
+  const pageHeight = Math.max(page.height, 1)
+  const minWidth = Math.min(options?.minWidth ?? INLINE_EDIT_MIN_WIDTH, pageWidth)
+  const minHeight = Math.min(options?.minHeight ?? INLINE_EDIT_MIN_HEIGHT, pageHeight)
+  let w = Math.min(Math.max(layout.w, minWidth), pageWidth)
+  let h = Math.min(Math.max(layout.h, minHeight), pageHeight)
+  let x = layout.x
+  let y = layout.y
+  if (x + w > pageWidth) x = pageWidth - w
+  if (x < 0) x = 0
+  if (y + h > pageHeight) y = pageHeight - h
+  if (y < 0) y = 0
+  return { x, y, w, h }
+}
+
+function paragraphEditorRect(
+  snapshot: LayoutHitSnapshot,
+  runs: RhwpTextRun[],
+  controls: RhwpControl[]
+): PageRect {
+  const runUnion = unionRects(runs.map(runRect))
+  const controlUnion = unionRects(controls.map((ctrl) => ({ x: ctrl.x, y: ctrl.y, w: ctrl.w, h: ctrl.h })))
+  const content = unionRects([runUnion, controlUnion].filter((rect): rect is PageRect => Boolean(rect)))
+  const bodyLeft = snapshot.pageInfo.bodyLeft ?? content?.x ?? 0
+  const bodyRight = snapshot.pageInfo.bodyRight ?? snapshot.pageInfo.width
+  const bodyWidth = Math.max(bodyRight - bodyLeft, INLINE_EDIT_MIN_WIDTH)
+  return fitEditorRect(
+    {
+      x: bodyLeft,
+      y: content?.y ?? snapshot.click.y,
+      w: bodyWidth,
+      h: content?.h ?? INLINE_EDIT_MIN_HEIGHT
+    },
+    snapshot.pageInfo
+  )
+}
+
+function cellEditorRect(snapshot: LayoutHitSnapshot, cellBox: RhwpControlCell, runs: RhwpTextRun[]): PageRect {
+  const runUnion = unionRects(runs.map(runRect))
+  return fitEditorRect(
+    {
+      x: cellBox.x,
+      y: cellBox.y,
+      w: cellBox.w,
+      h: Math.max(cellBox.h, runUnion?.h ?? 0)
+    },
+    snapshot.pageInfo
+  )
+}
+
+function headerFooterEditorRect(snapshot: LayoutHitSnapshot, runs: RhwpTextRun[], region: PageRect | null): PageRect {
+  const runUnion = unionRects(runs.map(runRect))
+  const area = region ?? runUnion
+  const bodyLeft = snapshot.pageInfo.bodyLeft ?? area?.x ?? 0
+  const bodyRight = snapshot.pageInfo.bodyRight ?? snapshot.pageInfo.width
+  return fitEditorRect(
+    {
+      x: bodyLeft,
+      y: runUnion?.y ?? area?.y ?? snapshot.click.y,
+      w: Math.max(bodyRight - bodyLeft, INLINE_EDIT_MIN_WIDTH),
+      h: Math.max(runUnion?.h ?? 0, INLINE_EDIT_MIN_HEIGHT)
+    },
+    snapshot.pageInfo
+  )
 }
 
 function sectionPath(sectionIndex: number): string {
@@ -405,14 +487,15 @@ function resolveHeaderFooterTarget(
   if (!indexed || !indexed.inHeaderFooter) return { ok: false, reason: UNRESOLVED_EDIT_TARGET_NOTICE }
   const editable = inspectParagraphEditability(xml, sectionPath(sectionIndex), nodeId)
   if (!editable.ok) return editable
-  const fallback = runs[0] ? runRect(runs[0]) : region ?? { x: snapshot.click.x, y: snapshot.click.y, w: 120, h: 18 }
   return {
     ok: true,
     target: {
       nodeId,
       text: editable.text,
       kind: isHeader ? 'header' : 'footer',
-      cursorRect: cursorToRect(textHit.cursorRect, fallback)
+      cursorRect: headerFooterEditorRect(snapshot, runs, region),
+      pageWidth: snapshot.pageInfo.width,
+      pageHeight: snapshot.pageInfo.height
     }
   }
 }
@@ -503,7 +586,9 @@ function resolveCellTarget(
       text: editable.text,
       kind: 'cell-paragraph',
       cellNodeId: cell.nodeId,
-      cursorRect: cursorToRect(hit.cursorRect, { x: cellBox.x, y: cellBox.y, w: Math.min(cellBox.w, 240), h: Math.min(cellBox.h, 22) })
+      cursorRect: cellEditorRect(snapshot, cellBox, cellRuns),
+      pageWidth: snapshot.pageInfo.width,
+      pageHeight: snapshot.pageInfo.height
     }
   }
 }
@@ -535,14 +620,15 @@ function resolveBodyParagraphTarget(
   if (!xml) return { ok: false, reason: UNRESOLVED_EDIT_TARGET_NOTICE }
   const editable = inspectParagraphEditability(xml, sectionPath(sectionIndex), nodeId)
   if (!editable.ok) return editable
-  const fallback = runs[0] ? runRect(runs[0]) : controls[0] ? { x: controls[0].x, y: controls[0].y, w: controls[0].w, h: 18 } : { x: snapshot.click.x, y: snapshot.click.y, w: 160, h: 18 }
   return {
     ok: true,
     target: {
       nodeId,
       text: editable.text,
       kind: 'paragraph',
-      cursorRect: cursorToRect(hit.cursorRect, fallback)
+      cursorRect: paragraphEditorRect(snapshot, runs, controls),
+      pageWidth: snapshot.pageInfo.width,
+      pageHeight: snapshot.pageInfo.height
     }
   }
 }

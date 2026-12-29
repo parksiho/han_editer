@@ -15,6 +15,7 @@ import {
   buildDirectEditOp,
   canDirectEditDocument,
   clientPointToPagePoint,
+  fitEditorRect,
   inlineEditKeyAction,
   inspectParagraphEditability,
   isProposalStale,
@@ -102,6 +103,10 @@ describe('PR12 direct document edit', () => {
     if (!title.resolved.ok) return
     expect(title.resolved.target.nodeId).toBe('sec0:pord:0')
     expect(title.resolved.target.text).toContain('샘플 EMS 구축 과제')
+    expect(title.resolved.target.cursorRect.w).toBeGreaterThan(500)
+    expect(title.resolved.target.cursorRect.h).toBeGreaterThanOrEqual(36)
+    expect(title.resolved.target.cursorRect.x + title.resolved.target.cursorRect.w).toBeLessThanOrEqual(title.snapshot.pageInfo.width + 0.1)
+    expect(title.resolved.target.cursorRect.y + title.resolved.target.cursorRect.h).toBeLessThanOrEqual(title.snapshot.pageInfo.height + 0.1)
 
     const tableTitle = await resolveAt(160, 208)
     expect(tableTitle.resolved.ok).toBe(true)
@@ -117,6 +122,9 @@ describe('PR12 direct document edit', () => {
     if (!empty.resolved.ok) return
     expect(empty.resolved.target.cellNodeId).toBe('sec0:tblord:0:r1c1')
     expect(empty.resolved.target.text).toBe('')
+    expect(empty.resolved.target.cursorRect.w).toBeGreaterThan(200)
+    expect(empty.resolved.target.cursorRect.h).toBeGreaterThanOrEqual(24)
+    expect(empty.resolved.target.cursorRect.x).toBeGreaterThan(200)
 
     const margin = await resolveAt(12, 12)
     expect(margin.resolved.ok).toBe(false)
@@ -125,6 +133,17 @@ describe('PR12 direct document edit', () => {
 
     const below = await resolveAt(200, 520)
     expect(below.resolved.ok).toBe(false)
+  })
+
+  it('sizes the editor to the target layout and keeps it on the page', () => {
+    const paragraph = fitEditorRect({ x: 113.4, y: 132.3, w: 566.9, h: 18 }, { width: 793.7, height: 1122.5 })
+    expect(paragraph.w).toBeGreaterThan(500)
+    expect(paragraph.h).toBeGreaterThanOrEqual(36)
+    const smallCell = fitEditorRect({ x: 700, y: 1080, w: 40, h: 16 }, { width: 793.7, height: 1122.5 })
+    expect(smallCell.w).toBeGreaterThanOrEqual(180)
+    expect(smallCell.h).toBeGreaterThanOrEqual(36)
+    expect(smallCell.x + smallCell.w).toBeLessThanOrEqual(793.7)
+    expect(smallCell.y + smallCell.h).toBeLessThanOrEqual(1122.5)
   })
 
   it('keeps page coordinates stable under zoom and scroll offsets', () => {
