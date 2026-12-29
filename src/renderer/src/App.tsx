@@ -7,6 +7,7 @@ import { allSelected, diffText, filterSelectedOps, localProposalPreview } from '
 import { extractPatchOpsFromText } from '../../shared/ai/providers'
 import {
   filterProposalOps,
+  nextProposalNoticeState,
   noticeAfterProposalFilter,
   NO_DOCUMENT_CHANGES_NOTICE,
   TRUNCATED_OVERWRITE_NOTICE
@@ -45,7 +46,13 @@ import {
 } from '../../shared/ai/chat-ui'
 
 type ChatItem = ChatHistoryItem
-type Proposal = { ops: PatchOp[]; raw: string; baseRevision: number; blockedOverwriteNodeIds: string[] }
+type Proposal = {
+  ops: PatchOp[]
+  raw: string
+  baseRevision: number
+  blockedOverwriteNodeIds: string[]
+  overwriteNoticeSeen: boolean
+}
 type InlineEditState = DirectEditTarget & { draft: string }
 type LastChatRequest = {
   messages: Array<{ role: 'user' | 'assistant'; content: string }>
@@ -155,6 +162,9 @@ export default function App() {
   const docRevisionRef = useRef(0)
   const streamBaseRevisionRef = useRef(0)
   const blockedOverwriteRef = useRef<string[]>([])
+  const overwriteNoticeSeenRef = useRef(false)
+  const chatNoticeRef = useRef('')
+  chatNoticeRef.current = chatNotice
   const currentBytesRef = useRef('')
   const pageLayoutsRef = useRef<PageLayoutSnapshot[]>([])
   const sectionXmlsRef = useRef<Map<number, string>>(new Map())
@@ -230,26 +240,32 @@ export default function App() {
         proposal.blockedOverwriteNodeIds,
         index
       )
-      const notice = noticeAfterProposalFilter(filtered.ops.length, filtered.droppedOverwrite)
+      const nextNotice = nextProposalNoticeState({
+        currentNotice: chatNoticeRef.current,
+        overwriteNoticeSeen: proposal.overwriteNoticeSeen || overwriteNoticeSeenRef.current,
+        keptCount: filtered.ops.length,
+        droppedOverwrite: filtered.droppedOverwrite
+      })
+      overwriteNoticeSeenRef.current = nextNotice.overwriteNoticeSeen
       if (filtered.ops.length === 0) {
         setProposal(null)
         setProposalSelected([])
         setProposalPreviews([])
-        setStatus(notice || NO_DOCUMENT_CHANGES_NOTICE)
-        setChatNotice(notice)
+        setStatus(nextNotice.notice || NO_DOCUMENT_CHANGES_NOTICE)
+        setChatNotice(nextNotice.notice)
         return
       }
       if (filtered.ops.length !== proposal.ops.length) {
-        setProposal({ ...proposal, ops: filtered.ops })
+        setProposal({ ...proposal, ops: filtered.ops, overwriteNoticeSeen: nextNotice.overwriteNoticeSeen })
         setProposalSelected(allSelected(filtered.ops.length))
         setProposalPreviews(filtered.previews)
-        setChatNotice(notice)
-        if (notice) setStatus(notice)
+        setChatNotice(nextNotice.notice)
+        if (nextNotice.notice) setStatus(nextNotice.notice)
         else setStatus((prev) => (prev === NO_DOCUMENT_CHANGES_NOTICE || prev === TRUNCATED_OVERWRITE_NOTICE ? '패치 제안을 확인한 뒤 적용하십시오.' : prev))
         return
       }
       setProposalPreviews(previews as PatchPreview[])
-      setChatNotice((prev) => (prev === NO_DOCUMENT_CHANGES_NOTICE || prev === TRUNCATED_OVERWRITE_NOTICE ? notice : prev))
+      setChatNotice(nextNotice.notice)
       setStatus((prev) => (prev === NO_DOCUMENT_CHANGES_NOTICE ? '패치 제안을 확인한 뒤 적용하십시오.' : prev))
     }).catch(() => {
       if (!cancelled) setProposalPreviews(fallback)
@@ -281,7 +297,8 @@ export default function App() {
           ops: streamedOpsRef.current,
           raw: c.toolName,
           baseRevision: streamBaseRevisionRef.current,
-          blockedOverwriteNodeIds: blockedOverwriteRef.current
+          blockedOverwriteNodeIds: blockedOverwriteRef.current,
+          overwriteNoticeSeen: overwriteNoticeSeenRef.current
         })
         setChat((prev) => markAssistantProposalNotice(prev))
       }
@@ -556,6 +573,8 @@ export default function App() {
     acceptChunksRef.current = true
     setChatError('')
     setChatNotice('')
+    chatNoticeRef.current = ''
+    overwriteNoticeSeenRef.current = false
     setCanRetry(false)
     setChat(turn.screenChat)
     setStreaming(true)
@@ -591,7 +610,8 @@ export default function App() {
             ops,
             raw: last?.content ?? '',
             baseRevision: streamBaseRevisionRef.current,
-            blockedOverwriteNodeIds: blockedOverwriteRef.current
+            blockedOverwriteNodeIds: blockedOverwriteRef.current,
+            overwriteNoticeSeen: overwriteNoticeSeenRef.current
           })
           return markAssistantProposalNotice(prev)
         }

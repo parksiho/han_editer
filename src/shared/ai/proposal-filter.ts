@@ -74,3 +74,27 @@ export function noticeAfterProposalFilter(
   if (keptCount > 0) return droppedOverwrite ? TRUNCATED_OVERWRITE_NOTICE : ''
   return droppedOverwrite ? TRUNCATED_OVERWRITE_NOTICE : NO_DOCUMENT_CHANGES_NOTICE
 }
+
+const MANAGED_PROPOSAL_NOTICES = new Set([NO_DOCUMENT_CHANGES_NOTICE, TRUNCATED_OVERWRITE_NOTICE])
+
+export function nextProposalNoticeState(input: {
+  currentNotice: string
+  overwriteNoticeSeen: boolean
+  keptCount: number
+  droppedOverwrite: number
+}): { notice: string; overwriteNoticeSeen: boolean } {
+  const overwriteNoticeSeen = input.overwriteNoticeSeen || input.droppedOverwrite > 0
+  if (input.currentNotice && !MANAGED_PROPOSAL_NOTICES.has(input.currentNotice)) {
+    return { notice: input.currentNotice, overwriteNoticeSeen }
+  }
+  if (input.keptCount === 0) {
+    return {
+      notice: overwriteNoticeSeen ? TRUNCATED_OVERWRITE_NOTICE : NO_DOCUMENT_CHANGES_NOTICE,
+      overwriteNoticeSeen
+    }
+  }
+  if (overwriteNoticeSeen) {
+    return { notice: TRUNCATED_OVERWRITE_NOTICE, overwriteNoticeSeen }
+  }
+  return { notice: '', overwriteNoticeSeen }
+}
