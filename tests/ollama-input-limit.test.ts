@@ -11,6 +11,7 @@ import {
 import {
   OLLAMA_ASCII_TOKENS_PER_CHAR,
   OLLAMA_AUTO_NUM_CTX_CAP,
+  OLLAMA_DIGIT_SYMBOL_TOKENS_PER_CHAR,
   OLLAMA_KOREAN_TOKENS_PER_CHAR,
   OLLAMA_NUM_CTX_STEPS,
   chooseOllamaNumCtx,
@@ -69,6 +70,45 @@ describe('Ollama input limit and token estimate', () => {
     const asciiEstimate = estimateOllamaTokens(ascii)
     expect(asciiEstimate / ascii.length).toBeGreaterThanOrEqual(0.3)
     expect(asciiEstimate / ascii.length).toBeLessThanOrEqual(0.4)
+
+    const spaced = 'hello world '.repeat(500)
+    expect(estimateOllamaTokens(spaced) / spaced.length).toBeGreaterThanOrEqual(0.3)
+    expect(estimateOllamaTokens(spaced) / spaced.length).toBeLessThanOrEqual(0.4)
+  })
+
+  it('counts digits and table punctuation near one token each so numeric CSV/xlsx estimates stay conservative', () => {
+    expect(OLLAMA_DIGIT_SYMBOL_TOKENS_PER_CHAR).toBe(1)
+    expect(estimateOllamaTokens('0123456789')).toBe(10)
+    expect(estimateOllamaTokens('|,;:+-/%()[]{}')).toBe(14)
+
+    const csv = [
+      '항목,1월,2월,3월,합계',
+      ...Array.from({ length: 200 }, (_, i) => `행${i + 1},${1000 + i},${2000 + i},${3000 + i},${6000 + i * 3}`)
+    ].join('\n')
+    const markdownTable = [
+      '| 구분 | 값1 | 값2 | 비율 |',
+      '| --- | --- | --- | --- |',
+      ...Array.from({ length: 120 }, (_, i) => `| 지표${i + 1} | ${10_000 + i} | ${20_000 + i} | ${((i % 90) + 10) / 100} |`)
+    ].join('\n')
+
+    for (const table of [csv, markdownTable]) {
+      let lettersOrSpace = 0
+      let digitsOrSymbols = 0
+      let wide = 0
+      for (const char of table) {
+        const code = char.codePointAt(0) ?? 0
+        if (code > 0x7f) wide += 1
+        else if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) {
+          lettersOrSpace += 1
+        } else digitsOrSymbols += 1
+      }
+      const conservativeFloor = Math.ceil(wide * 0.7 + lettersOrSpace * 0.3 + digitsOrSymbols * 1)
+      const estimate = estimateOllamaTokens(table)
+      const oldAsciiEstimate = Math.ceil(table.length * 0.35)
+      expect(estimate).toBeGreaterThanOrEqual(conservativeFloor)
+      expect(estimate).toBeGreaterThanOrEqual(digitsOrSymbols)
+      expect(estimate / oldAsciiEstimate).toBeGreaterThan(1.8)
+    }
   })
 
   it('normalizes missing or invalid input limits to auto and keeps other settings', () => {

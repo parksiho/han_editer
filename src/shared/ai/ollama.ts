@@ -15,6 +15,7 @@ export const OLLAMA_INPUT_BUDGET_BASELINE = 20000
 export const OLLAMA_OUTPUT_RESERVE_TOKENS = OLLAMA_CONTEXT_BASELINE - OLLAMA_INPUT_BUDGET_BASELINE
 export const OLLAMA_KOREAN_TOKENS_PER_CHAR = 0.8
 export const OLLAMA_ASCII_TOKENS_PER_CHAR = 0.35
+export const OLLAMA_DIGIT_SYMBOL_TOKENS_PER_CHAR = 1
 export const OLLAMA_RETRY_REFERENCE_RATIO = 0.5
 
 const autoNumCtxByModel = new Map<string, number>()
@@ -160,16 +161,29 @@ export function parseOllamaContextLength(modelInfo: unknown): number | undefined
   return max > 0 ? max : undefined
 }
 
+function isAsciiLetterOrSpace(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0d ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a)
+  )
+}
+
 export function estimateOllamaTokens(text: string): number {
   if (!text) return 0
   let wide = 0
-  let ascii = 0
+  let lettersOrSpace = 0
+  let digitsOrSymbols = 0
   for (const char of text) {
     const code = char.codePointAt(0) ?? 0
     if (code > 0x7f) wide += 1
-    else ascii += 1
+    else if (isAsciiLetterOrSpace(code)) lettersOrSpace += 1
+    else digitsOrSymbols += 1
   }
-  return Math.max(1, Math.ceil((wide * 16 + ascii * 7) / 20))
+  return Math.max(1, Math.ceil((wide * 16 + lettersOrSpace * 7 + digitsOrSymbols * 20) / 20))
 }
 
 export function ollamaInputBudgetTokens(numCtx: number): number {
