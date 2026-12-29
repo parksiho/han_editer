@@ -7,7 +7,9 @@ export const OLLAMA_ERROR_DETAIL_LIMIT = 180
 export const OLLAMA_SHOW_CONCURRENCY = 4
 export const OLLAMA_NUM_CTX_MIN = 4096
 export const OLLAMA_NUM_CTX_CAP = 32768
-export const OLLAMA_OUTPUT_RESERVE_TOKENS = 2048
+export const OLLAMA_CONTEXT_BASELINE = 32768
+export const OLLAMA_INPUT_BUDGET_BASELINE = 20000
+export const OLLAMA_OUTPUT_RESERVE_TOKENS = OLLAMA_CONTEXT_BASELINE - OLLAMA_INPUT_BUDGET_BASELINE
 
 export interface OllamaTagModel {
   name: string
@@ -76,6 +78,9 @@ export function koreanOllamaFailure(status: number, detail: string): string {
   if (/does not support tools/.test(lower)) {
     return '선택한 Ollama 모델은 도구 호출을 지원하지 않습니다.'
   }
+  if (isOllamaContextOverflowError(clipped)) {
+    return '입력이 모델 컨텍스트 길이를 넘었습니다. 참고 자료나 대화 기록을 줄인 뒤 다시 시도해 주세요.'
+  }
   if (status === 400) {
     return clipped ? `Ollama 요청이 실패했습니다 (400). ${clipped}` : 'Ollama 요청이 실패했습니다 (400).'
   }
@@ -99,6 +104,12 @@ export function koreanOllamaStreamError(detail: string): string {
 
 export function isOllamaToolsUnsupportedError(detail: string): boolean {
   return /does not support tools/i.test(detail)
+}
+
+export function isOllamaContextOverflowError(detail: string): boolean {
+  return /prompt is longer than the context|exceeds the available context|input length exceeds the context|longer than the context length/i.test(
+    detail
+  )
 }
 
 export function normalizeOllamaModelName(raw: string | undefined | null): string {
@@ -143,8 +154,17 @@ export function parseOllamaContextLength(modelInfo: unknown): number | undefined
 
 export function estimateOllamaTokens(text: string): number {
   if (!text) return 0
-  const bytes = new TextEncoder().encode(text).length
-  return Math.max(text.length, Math.ceil(bytes / 2))
+  let tokens = 0
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0
+    tokens += code > 0x7f ? 2 : 1
+  }
+  return tokens
+}
+
+export function ollamaInputBudgetTokens(numCtx: number): number {
+  const ctx = Math.max(1, numCtx)
+  return Math.max(512, Math.floor((ctx * OLLAMA_INPUT_BUDGET_BASELINE) / OLLAMA_CONTEXT_BASELINE))
 }
 
 export function estimateOllamaInputTokens(messages: OllamaChatMessage[], toolsJson = ''): number {
@@ -156,13 +176,16 @@ export function estimateOllamaInputTokens(messages: OllamaChatMessage[], toolsJs
   return total
 }
 
-export function chooseOllamaNumCtx(inputTokens: number, modelMaxContext?: number): number {
-  const needed = Math.max(0, inputTokens) + OLLAMA_OUTPUT_RESERVE_TOKENS
-  const rounded = Math.ceil(needed / 1024) * 1024
+export function chooseOllamaNumCtx(inputTokens: number, modelMaxContext?: number, loadedContext?: number): number {
+  const needed = Math.ceil((Math.max(0, inputTokens) * OLLAMA_CONTEXT_BASELINE) / OLLAMA_INPUT_BUDGET_BASELINE)
+  const rounded = Math.ceil(Math.max(needed, OLLAMA_NUM_CTX_MIN) / 1024) * 1024
   const modelCap = modelMaxContext && modelMaxContext > 0 ? modelMaxContext : OLLAMA_NUM_CTX_CAP
-  const cap = Math.min(OLLAMA_NUM_CTX_CAP, modelCap)
+  const loaded = loadedContext && loadedContext > 0 ? loadedContext : 0
+  const cap = Math.min(Math.max(OLLAMA_NUM_CTX_CAP, loaded), modelCap)
   const floor = Math.min(OLLAMA_NUM_CTX_MIN, cap)
-  return Math.max(floor, Math.min(rounded, cap))
+  const fitted = Math.max(floor, Math.min(rounded, cap))
+  if (loaded > fitted) return Math.min(loaded, modelCap)
+  return fitted
 }
 
 export function ollamaPatchTools() {
@@ -227,6 +250,22 @@ export async function fetchOllamaTags(baseUrl: string, signal?: AbortSignal): Pr
   }
   const json = (await response.json()) as { models?: OllamaTagModel[] }
   return json.models ?? []
+}
+
+export async function fetchOllamaLoadedContext(baseUrl: string, model: string, signal?: AbortSignal): Promise<number | undefined> {
+  try {
+    const response = await safeFetch(ollamaEndpoint(baseUrl, '/api/ps'), { signal })
+    if (!response.ok) return undefined
+    const json = (await response.json()) as { models?: Array<{ name?: string; model?: string; context_length?: number }> }
+    const found = (json.models ?? []).find(
+      (item) => ollamaModelsMatch(item.name ?? '', model) || ollamaModelsMatch(item.model ?? '', model)
+    )
+    const ctx = found?.context_length
+    return typeof ctx === 'number' && ctx > 0 ? ctx : undefined
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error
+    return undefined
+  }
 }
 
 export async function fetchOllamaShow(baseUrl: string, model: string, signal?: AbortSignal): Promise<OllamaShowInfo | null> {

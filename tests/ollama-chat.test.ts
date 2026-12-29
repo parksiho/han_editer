@@ -1,8 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_AI_SETTINGS, type AiSettings } from '../src/shared/types'
 import { listProviderModels, testProviderConnection } from '../src/shared/ai/connection'
-import { streamChat } from '../src/shared/ai/providers'
+import { extractPatchOpsFromText, streamChat } from '../src/shared/ai/providers'
 import { ollamaEndpoint, validateOllamaBaseUrl } from '../src/shared/ai/ollama-url'
+import { wrapReferenceData } from '../src/shared/ai/prompt'
+import { toProviderChatMessages } from '../src/shared/ai/chat-ui'
+import {
+  fitOllamaChatMessages,
+  OLLAMA_REFERENCE_TRUNCATION_NOTICE,
+  selectRelevantReferenceText
+} from '../src/shared/ai/ollama-budget'
 import {
   OLLAMA_NUM_CTX_CAP,
   OLLAMA_SHOW_CONCURRENCY,
@@ -290,5 +297,122 @@ describe('Ollama chat 400 investigation and recovery', () => {
     expect(fitted).toBeLessThanOrEqual(OLLAMA_NUM_CTX_CAP)
     expect(chooseOllamaNumCtx(100_000, 8192)).toBe(8192)
     expect(chooseOllamaNumCtx(100_000, 262144)).toBe(OLLAMA_NUM_CTX_CAP)
+    expect(chooseOllamaNumCtx(100, 131072, 32768)).toBe(32768)
+  })
+
+  it('prefers question-related reference sections and keeps reference tags intact', () => {
+    const reference = [
+      '# 일반안내.txt',
+      '이 문서는  unrelated boilerplate 입니다. '.repeat(80),
+      '# 과제정보.txt',
+      '과제명은 샘플 EMS 구축 과제이고 수행기관은 샘플기업입니다.'
+    ].join('\n\n')
+    const selected = selectRelevantReferenceText(reference, '과제명과 수행기관을 채워 주세요', 160)
+    expect(selected.truncated).toBe(true)
+    expect(selected.text).toContain('샘플 EMS 구축 과제')
+    expect(selected.text).not.toContain('boilerplate')
+
+    const fitted = fitOllamaChatMessages(
+      [
+        { role: 'system', content: '시스템 프롬프트' },
+        { role: 'user', content: `과제명을 채워 주세요\n\n${wrapReferenceData(reference)}` }
+      ],
+      220
+    )
+    const user = fitted.messages.find((message) => message.role === 'user')?.content ?? ''
+    expect(fitted.truncatedReferences).toBe(true)
+    expect(user).toContain('<reference_data>')
+    expect(user).toContain('</reference_data>')
+    expect(user.indexOf('<reference_data>')).toBeLessThan(user.indexOf('</reference_data>'))
+    expect(user.endsWith('</reference_data>')).toBe(true)
+    expect(user).toContain('과제명을 채워 주세요')
+  })
+
+  it('drops older history first and keeps the system prompt and current question', () => {
+    const fitted = fitOllamaChatMessages(
+      [
+        { role: 'system', content: '시스템 유지' },
+        { role: 'user', content: '오래된 질문 '.repeat(40) },
+        { role: 'assistant', content: '오래된 답 '.repeat(40) },
+        { role: 'user', content: '현재 질문입니다' }
+      ],
+      80
+    )
+    expect(fitted.messages[0]).toEqual({ role: 'system', content: '시스템 유지' })
+    expect(fitted.messages.at(-1)).toEqual({ role: 'user', content: '현재 질문입니다' })
+    expect(fitted.truncatedHistory).toBe(true)
+    expect(fitted.messages.some((message) => message.content.includes('오래된 질문'))).toBe(false)
+  })
+
+  it('notifies when only part of the references are sent and maps context overflow to Korean', async () => {
+    const bodies: Array<{ messages: Array<{ role: string; content: string }> }> = []
+    mockFetch(async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/api/show')) return jsonResponse({ capabilities: ['completion', 'tools'], model_info: { 'llama.context_length': 32768 } })
+      if (url.endsWith('/api/ps')) return jsonResponse({ models: [{ name: 'llama3.2', context_length: 32768 }] })
+      if (url.endsWith('/api/chat')) {
+        bodies.push(JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> })
+        return ndjsonResponse(['{"message":{"role":"assistant","content":"ok"},"done":true}\n'])
+      }
+      return jsonResponse({ error: 'missing' }, 500)
+    })
+    const longRef = `과제명 샘플 EMS\n\n${'참고본문 '.repeat(20000)}`
+    const chunks = await collect(
+      streamChat(settings(), {}, [
+        { role: 'system', content: '시스템' },
+        { role: 'user', content: `과제명을 채워 주세요\n\n${wrapReferenceData(longRef)}` }
+      ])
+    )
+    expect(chunks.some((chunk) => chunk.type === 'notice' && chunk.text === OLLAMA_REFERENCE_TRUNCATION_NOTICE)).toBe(true)
+    const sent = bodies[0]?.messages.find((message) => message.role === 'user')?.content ?? ''
+    expect(sent).toContain('<reference_data>')
+    expect(sent).toContain('</reference_data>')
+    expect(sent.length).toBeLessThan(longRef.length)
+    expect(toProviderChatMessages([{ role: 'user', content: '과제명을 채워 주세요' }])).toEqual([
+      { role: 'user', content: '과제명을 채워 주세요' }
+    ])
+
+    mockFetch(async (input) => {
+      if (String(input).endsWith('/api/show')) return jsonResponse({ capabilities: ['completion'] })
+      return jsonResponse({ error: 'the prompt is longer than the context length currently available to the model' }, 400)
+    })
+    const overflow = await collect(streamChat(settings(), {}, [{ role: 'user', content: '안녕' }]))
+    expect(overflow.at(-1)?.error).toMatch(/컨텍스트 길이/)
+    expect(overflow.at(-1)?.error).not.toMatch(/제공자 요청이 실패했습니다/)
+  })
+
+  it('converts object tool_calls and documents the text fallback patch fields', async () => {
+    mockFetch(async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/api/show')) return jsonResponse({ capabilities: ['completion', 'tools'] })
+      if (url.endsWith('/api/chat')) {
+        const body = JSON.parse(String(init?.body)) as { tools?: unknown[] }
+        expect(body.tools?.length).toBeGreaterThan(0)
+        return ndjsonResponse([
+          '{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"fill_table_cell","arguments":{"nodeId":"n1","newText":"샘플"}}}]},"done":true}\n'
+        ])
+      }
+      return jsonResponse({ models: [] })
+    })
+    const tools = await collect(streamChat(settings(), {}, [{ role: 'user', content: '채워' }]))
+    expect(tools).toContainEqual({ type: 'tool', toolName: 'fill_table_cell', toolArgs: { nodeId: 'n1', newText: '샘플' } })
+
+    let fallbackBody: { messages: Array<{ role: string; content: string }>; tools?: unknown } | undefined
+    mockFetch(async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/api/show')) return jsonResponse({ capabilities: ['completion'] })
+      if (url.endsWith('/api/chat')) {
+        fallbackBody = JSON.parse(String(init?.body)) as typeof fallbackBody
+        return ndjsonResponse(['{"message":{"role":"assistant","content":"[{\\"tool\\":\\"fill_table_cell\\",\\"text\\":\\"샘플\\"}]"},"done":true}\n'])
+      }
+      return jsonResponse({ models: [] })
+    })
+    await collect(streamChat(settings(), {}, [{ role: 'system', content: '시스템' }, { role: 'user', content: '채워' }]))
+    expect(fallbackBody?.tools).toBeUndefined()
+    expect(fallbackBody?.messages[0]?.content).toContain('"type":"fill_table_cell"')
+    expect(fallbackBody?.messages[0]?.content).toContain('newText')
+    expect(extractPatchOpsFromText('[{"tool":"fill_table_cell","nodeId":"n1","text":"샘플"}]')).toEqual([
+      { type: 'fill_table_cell', nodeId: 'n1', text: '샘플', newText: '샘플' }
+    ])
   })
 })

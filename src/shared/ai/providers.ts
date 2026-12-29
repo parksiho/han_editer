@@ -1,11 +1,12 @@
 import type { AiProviderId, AiSettings } from '../types'
-import { PATCH_TOOLS } from './prompt'
+import { PATCH_JSON_FALLBACK_GUIDE, PATCH_TOOLS } from './prompt'
 import { STREAM_IDLE_TIMEOUT_MS, createIdleTimeoutController, createTimeoutController } from './abort'
 import { normalizeOpenAiCompatBaseUrl } from './http-url'
 import { ollamaEndpoint, validateOllamaBaseUrl } from './ollama-url'
 import {
   chooseOllamaNumCtx,
   estimateOllamaInputTokens,
+  fetchOllamaLoadedContext,
   fetchOllamaShow,
   isOllamaToolsUnsupportedError,
   koreanOllamaFailure,
@@ -14,10 +15,12 @@ import {
   modelSupportsTools,
   normalizeOllamaMessages,
   normalizeOllamaModelName,
+  ollamaInputBudgetTokens,
   ollamaPatchTools,
   parseOllamaToolArguments,
   readOllamaErrorDetail
 } from './ollama'
+import { fitOllamaChatMessages, OLLAMA_REFERENCE_TRUNCATION_NOTICE } from './ollama-budget'
 import { ProviderHttpError, toKoreanProviderError } from './provider-errors'
 import { safeFetch } from './safe-fetch'
 import { streamChatGptResponses } from './chatgpt-responses'
@@ -29,7 +32,7 @@ export interface ChatMessage {
 }
 
 export interface StreamChunk {
-  type: 'text' | 'tool' | 'done' | 'error'
+  type: 'text' | 'tool' | 'done' | 'error' | 'notice'
   text?: string
   toolName?: string
   toolArgs?: Record<string, unknown>
@@ -391,6 +394,20 @@ export function geminiToolsPayload() {
   return [{ functionDeclarations: PATCH_TOOLS.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })) }]
 }
 
+function prepareOllamaMessages(
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
+  withTools: boolean
+): Array<{ role: 'system' | 'user' | 'assistant'; content: string }> {
+  if (withTools) return messages
+  const next = messages.map((message) => ({ ...message }))
+  const system = next.find((message) => message.role === 'system')
+  if (system) {
+    system.content = `${system.content}\n${PATCH_JSON_FALLBACK_GUIDE}`
+    return next
+  }
+  return [{ role: 'system', content: PATCH_JSON_FALLBACK_GUIDE }, ...next]
+}
+
 async function throwOllamaHttpError(response: Response): Promise<never> {
   const detail = await readOllamaErrorDetail(response)
   throw new ProviderHttpError(response.status, 'ollama', koreanOllamaFailure(response.status, detail))
@@ -422,14 +439,18 @@ async function* streamOllama(
   if (show?.capabilities && !show.capabilities.includes('completion')) {
     throw new Error('선택한 Ollama 모델은 채팅을 지원하지 않습니다. 대화형 모델을 선택해 주세요.')
   }
+  const loadedContext = await fetchOllamaLoadedContext(settings.ollamaBaseUrl, model, signal)
   const tools = ollamaPatchTools()
   const sendTools = modelSupportsTools(show?.capabilities) !== false
-  const toolsJson = sendTools ? JSON.stringify(tools) : ''
-  const numCtx = chooseOllamaNumCtx(estimateOllamaInputTokens(normalized, toolsJson), show?.contextLength)
+  const toolsJson = sendTools ? JSON.stringify(tools) : PATCH_JSON_FALLBACK_GUIDE
+  const numCtx = chooseOllamaNumCtx(estimateOllamaInputTokens(normalized, toolsJson), show?.contextLength, loadedContext)
+  const inputBudget = Math.max(512, ollamaInputBudgetTokens(numCtx) - estimateOllamaInputTokens([], toolsJson))
+  const fitted = fitOllamaChatMessages(normalized, inputBudget)
+  if (fitted.truncatedReferences) yield { type: 'notice', text: OLLAMA_REFERENCE_TRUNCATION_NOTICE }
   const payload = (withTools: boolean): Record<string, unknown> => ({
     model,
     stream: true,
-    messages: normalized,
+    messages: prepareOllamaMessages(fitted.messages, withTools),
     options: { num_ctx: numCtx },
     ...(withTools ? { tools } : {})
   })
@@ -503,17 +524,34 @@ function safeJson(text: string): Record<string, unknown> {
   }
 }
 
+export function normalizePatchOpRecord(op: Record<string, unknown>): Record<string, unknown> {
+  const type = String(op.type ?? op.tool ?? op.name ?? op.op ?? '')
+  const next: Record<string, unknown> = { ...op, type }
+  if (type === 'insert_paragraph') {
+    if (next.text == null && typeof next.newText === 'string') next.text = next.newText
+    if (next.text == null && typeof next.content === 'string') next.text = next.content
+  } else if (next.newText == null) {
+    if (typeof next.text === 'string') next.newText = next.text
+    else if (typeof next.value === 'string') next.newText = next.value
+  }
+  delete next.tool
+  return next
+}
+
 export function extractPatchOpsFromText(text: string): Array<Record<string, unknown>> {
   const fenced = /```json\s*([\s\S]*?)```/i.exec(text)
   const raw = fenced?.[1] ?? text
   try {
     const parsed = JSON.parse(raw) as unknown
-    if (Array.isArray(parsed)) return parsed as Array<Record<string, unknown>>
-    if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { ops?: unknown }).ops)) {
-      return (parsed as { ops: Array<Record<string, unknown>> }).ops
-    }
+    const ops = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { ops?: unknown }).ops)
+        ? (parsed as { ops: unknown[] }).ops
+        : []
+    return ops
+      .filter((op): op is Record<string, unknown> => Boolean(op) && typeof op === 'object')
+      .map((op) => normalizePatchOpRecord(op))
   } catch {
     return []
   }
-  return []
 }
