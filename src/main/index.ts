@@ -17,6 +17,8 @@ import { PatchHistory } from '../shared/hwpx/transaction'
 import { atomicWriteFile, ensureBackup, friendlySaveError, readFileBuffer } from '../shared/hwpx/file-safety'
 import { ProjectHub } from '../shared/refs/project-hub'
 import { extractTextFromFile } from '../shared/refs/extract-text'
+import { REFERENCE_FILE_DIALOG_FILTERS } from '../shared/refs/allowed-formats'
+import { readUploadedImage } from '../shared/refs/uploaded-image'
 import { assertExtractPathAllowed, assertSafeProjectId } from '../shared/refs/path-guard'
 import { listOllamaModels, streamChat, type ChatMessage, type ProviderKeys } from '../shared/ai/providers'
 import { listProviderModels, testProviderConnection } from '../shared/ai/connection'
@@ -575,15 +577,16 @@ ipcMain.handle('projects:addFile', async (_e, projectId: string) => {
   assertSafeProjectId(projectId)
   const result = await dialog.showOpenDialog({
     title: '참고 파일 추가',
-    filters: [{ name: '참고 문서', extensions: ['txt', 'md', 'pdf', 'docx', 'hwp', 'hwpx', 'json', 'csv'] }],
+    filters: REFERENCE_FILE_DIALOG_FILTERS,
     properties: ['openFile', 'multiSelections']
   })
   if (result.canceled) return hub().load(projectId)
-  for (const file of result.filePaths) {
-    dialogSelectedPaths.add(file)
-    await hub().addReferenceFile(projectId, file)
+  for (const file of result.filePaths) dialogSelectedPaths.add(file)
+  const added = await hub().addReferenceSelections(projectId, result.filePaths)
+  if (added.errors.length > 0) {
+    throw new Error(added.errors.join('\n'))
   }
-  return hub().load(projectId)
+  return added.project
 })
 ipcMain.handle('projects:toggleFile', async (_e, projectId: string, fileId: string, enabled: boolean) => hub().setFileEnabled(assertSafeProjectId(projectId), fileId, enabled))
 ipcMain.handle('projects:removeFile', async (_e, projectId: string, fileId: string) => hub().removeFile(assertSafeProjectId(projectId), fileId))
@@ -627,10 +630,8 @@ ipcMain.handle('image:pick', async () => {
   if (result.canceled || !result.filePaths[0]) return null
   const filePath = result.filePaths[0]
   dialogSelectedPaths.add(filePath)
-  const bytes = readFileSync(filePath)
-  const ext = extname(filePath).toLowerCase()
-  const mimeType = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.gif' ? 'image/gif' : ext === '.webp' ? 'image/webp' : 'image/png'
-  return { name: basename(filePath), mimeType, base64: bytes.toString('base64') }
+  const uploaded = readUploadedImage(filePath)
+  return { name: uploaded.name, mimeType: uploaded.mimeType, base64: uploaded.base64 }
 })
 ipcMain.handle('image:clipboard', async () => {
   const image = clipboard.readImage()
