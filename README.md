@@ -11,7 +11,7 @@
 - `.hwpx` 무손실 편집: `hp:cellAddr` / `hp:cellSpan` / 머리말·꼬리말·글자 스타일을 유지한 채 셀 텍스트만 패치
 - AI 한 턴의 패치를 단일 트랜잭션으로 적용하고 Undo/Redo
 - 저장 전 자동 백업과 임시 파일 + `fsync` + rename 원자적 저장
-- 프로젝트 단위 참고 파일(TXT, MD, PDF, DOCX, HWP, HWPX, JSON, CSV)과 참조 ON/OFF
+- 프로젝트 단위 참고 파일(TXT, MD, PDF, DOCX, XLSX, PPTX, HWP, HWPX, JSON, CSV)과 참조 ON/OFF
 - 화면 캡처, 이미지 파일, 클립보드 붙여넣기 (macOS 화면 기록 권한 안내 포함)
 - OpenAI, Anthropic, xAI, Gemini API 키는 Electron `safeStorage`로 저장
 - ChatGPT 계정 제공자: API 키 없이 Sign in with ChatGPT로 로그인해 구독 사용량으로 Responses API를 호출
@@ -75,7 +75,7 @@ Windows 설치 파일은 Windows 또는 해당 타깃 빌드 환경에서 생성
 ## 사용 방법
 
 1. **문서 열기**로 `.hwpx` 또는 `.hwp`를 엽니다.
-2. 오른쪽 **참고 자료 허브**에서 프로젝트를 만들고 참고 파일을 추가합니다. 파일마다 **참조 ON/OFF**를 선택할 수 있습니다.
+2. 오른쪽 **참고 자료 허브**에서 프로젝트를 만들고 참고 파일을 추가합니다. 지원 형식은 TXT, MD, PDF, DOCX, XLSX, PPTX, HWP, HWPX, JSON, CSV입니다. 파일마다 **참조 ON/OFF**를 선택할 수 있습니다.
 3. 화면 캡처, 이미지 파일, 클립보드 붙여넣기로 이미지를 허브에 모읍니다.
 4. AI 채팅에 서식 작성을 지시합니다. 제안 카드에서 대상 `nodeId`를 확인한 뒤 적용하거나 거절합니다.
 5. **저장**하면 `.hwpx`만 원본 경로에 기록됩니다. 첫 저장 전에 `*.bak.hwpx` 백업이 생성됩니다.

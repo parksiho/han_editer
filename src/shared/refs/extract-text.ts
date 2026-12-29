@@ -4,6 +4,8 @@ import { loadHwpxPackage } from '../hwpx/package'
 import { indexHwpxPackage } from '../hwpx/indexer'
 import { extractStructuredFromIndex, extractStructuredHwpx } from './hwpx-structure'
 import { formatStructuredExtract } from './format-structure'
+import { extractXlsxText } from './xlsx-extract'
+import { extractPptxText } from './pptx-extract'
 import type { HwpxStructuredExtract } from '../types'
 
 export async function extractTextFromFile(filePath: string, bytes?: Buffer): Promise<string> {
@@ -24,6 +26,14 @@ export async function extractTextFromFile(filePath: string, bytes?: Buffer): Pro
     const mammoth = await import('mammoth')
     const result = await mammoth.extractRawText({ buffer: data })
     return result.value
+  }
+
+  if (ext === '.xlsx') {
+    return extractXlsxText(data)
+  }
+
+  if (ext === '.pptx') {
+    return extractPptxText(data)
   }
 
   if (ext === '.pdf') {

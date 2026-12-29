@@ -8,6 +8,7 @@ import { isAllowedOllamaBaseUrl } from '../../shared/ai/ollama-url'
 import { isAllowedHttpBaseUrl } from '../../shared/ai/http-url'
 import { mergeOpenRouterLoginSettings } from '../../shared/ai/openrouter-settings'
 import { renderDocumentPages } from './rhwp-viewer'
+import { REFERENCE_FILE_FORMAT_HINT } from '../../shared/refs/allowed-formats'
 import {
   assistantBubbleText,
   beginChatTurn,
@@ -492,9 +493,13 @@ export default function App() {
   }
 
   async function addRefs() {
-    const p = await ensureProject()
-    const next = await window.hanEditor.addProjectFiles(p.id)
-    setProject(next)
+    try {
+      const p = await ensureProject()
+      const next = await window.hanEditor.addProjectFiles(p.id)
+      setProject(next)
+    } catch (error) {
+      showError(error, '참고 파일을 추가하지 못했습니다.')
+    }
   }
 
   async function capture() {
@@ -661,6 +666,7 @@ export default function App() {
                 </select>
                 <button onClick={() => void addRefs()}>참고 파일 추가</button>
               </div>
+              <p className="muted">{REFERENCE_FILE_FORMAT_HINT}</p>
               {(project?.files ?? []).map((f) => (
                 <div className="card row" key={f.id}>
                   <strong>{f.name}</strong>

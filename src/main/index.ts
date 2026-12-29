@@ -17,6 +17,7 @@ import { PatchHistory } from '../shared/hwpx/transaction'
 import { atomicWriteFile, ensureBackup, friendlySaveError, readFileBuffer } from '../shared/hwpx/file-safety'
 import { ProjectHub } from '../shared/refs/project-hub'
 import { extractTextFromFile } from '../shared/refs/extract-text'
+import { REFERENCE_FILE_DIALOG_FILTERS } from '../shared/refs/allowed-formats'
 import { assertExtractPathAllowed, assertSafeProjectId } from '../shared/refs/path-guard'
 import { listOllamaModels, streamChat, type ChatMessage, type ProviderKeys } from '../shared/ai/providers'
 import { listProviderModels, testProviderConnection } from '../shared/ai/connection'
@@ -575,7 +576,7 @@ ipcMain.handle('projects:addFile', async (_e, projectId: string) => {
   assertSafeProjectId(projectId)
   const result = await dialog.showOpenDialog({
     title: '참고 파일 추가',
-    filters: [{ name: '참고 문서', extensions: ['txt', 'md', 'pdf', 'docx', 'hwp', 'hwpx', 'json', 'csv'] }],
+    filters: REFERENCE_FILE_DIALOG_FILTERS,
     properties: ['openFile', 'multiSelections']
   })
   if (result.canceled) return hub().load(projectId)

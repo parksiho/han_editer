@@ -5,6 +5,7 @@ import { extractBinDataImagesFromHwpx, extFromMimeType, formatBinDataImageList }
 import { extractHwpxReference, extractTextFromFile } from './extract-text'
 import { formatStructuredExtract } from './format-structure'
 import { assertSafeProjectId } from './path-guard'
+import { assertAllowedReferenceExt } from './allowed-formats'
 
 function nowIso(): string {
   return new Date().toISOString()
@@ -75,32 +76,40 @@ export class ProjectHub {
   async addReferenceFile(projectId: string, sourcePath: string): Promise<ReferenceFileMeta> {
     this.require(projectId)
     const id = uid('file')
-    const ext = extname(sourcePath).toLowerCase()
+    const ext = assertAllowedReferenceExt(extname(sourcePath).toLowerCase())
     const stored = join(this.projectDir(projectId), 'files', `${id}${ext}`)
     copyFileSync(sourcePath, stored)
-    let text = await extractTextFromFile(sourcePath, readFileSync(stored))
     const textPath = join(this.projectDir(projectId), 'texts', `${id}.txt`)
     let structuredPath: string | undefined
     const extractedImageIds: string[] = []
-    if (ext === '.hwpx') {
-      const extracted = await extractHwpxReference(sourcePath, readFileSync(stored))
-      text = extracted.text
-      structuredPath = join(this.projectDir(projectId), 'texts', `${id}.structure.json`)
-      writeFileSync(structuredPath, JSON.stringify(extracted.structured, null, 2), 'utf8')
-      const images = await extractBinDataImagesFromHwpx(readFileSync(stored))
-      for (const image of images) {
-        const storedImage = this.addImage(
-          projectId,
-          image.bytes,
-          image.mimeType,
-          image.fileName,
-          'hwpx-bindata',
-          { sourceFileId: id, originalPath: image.path, sha256: image.sha256 }
-        )
-        extractedImageIds.push(storedImage.id)
+    let text: string
+    try {
+      text = await extractTextFromFile(sourcePath, readFileSync(stored))
+      if (ext === '.hwpx') {
+        const extracted = await extractHwpxReference(sourcePath, readFileSync(stored))
+        text = extracted.text
+        structuredPath = join(this.projectDir(projectId), 'texts', `${id}.structure.json`)
+        writeFileSync(structuredPath, JSON.stringify(extracted.structured, null, 2), 'utf8')
+        const images = await extractBinDataImagesFromHwpx(readFileSync(stored))
+        for (const image of images) {
+          const storedImage = this.addImage(
+            projectId,
+            image.bytes,
+            image.mimeType,
+            image.fileName,
+            'hwpx-bindata',
+            { sourceFileId: id, originalPath: image.path, sha256: image.sha256 }
+          )
+          extractedImageIds.push(storedImage.id)
+        }
       }
+      writeFileSync(textPath, text, 'utf8')
+    } catch (error) {
+      if (existsSync(stored)) rmSync(stored)
+      if (existsSync(textPath)) rmSync(textPath)
+      if (structuredPath && existsSync(structuredPath)) rmSync(structuredPath)
+      throw error
     }
-    writeFileSync(textPath, text, 'utf8')
     const meta: ReferenceFileMeta = {
       id,
       name: basename(sourcePath),
