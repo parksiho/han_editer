@@ -6,6 +6,9 @@ import { ProviderHttpError, toKoreanProviderError } from './provider-errors'
 import { safeFetch } from './safe-fetch'
 import type { ProviderKeys } from './providers'
 import { listChatGptModels } from './chatgpt-responses'
+import { OPENROUTER_MODELS_URL } from './openrouter-constants'
+import { listOpenRouterModelInfos } from './openrouter-models'
+import { assertOpenRouterUrl } from './openrouter-oauth'
 
 export interface ConnectionTestResult {
   ok: boolean
@@ -53,6 +56,12 @@ function resolveProviderRequest(settings: AiSettings, keys: ProviderKeys, kind: 
     const headers: Record<string, string> = {}
     if (keys.custom?.trim()) headers.Authorization = `Bearer ${keys.custom.trim()}`
     return { url: `${base}/models`, headers }
+  }
+  if (provider === 'openrouter') {
+    return {
+      url: assertOpenRouterUrl(OPENROUTER_MODELS_URL, 'models'),
+      headers: { Authorization: `Bearer ${requireKey(keys.openrouter, 'OpenRouter')}` }
+    }
   }
   if (provider === 'anthropic') {
     return {
@@ -171,6 +180,10 @@ export async function listProviderModels(
       } finally {
         timeout.cleanup()
       }
+    }
+    if (settings.provider === 'openrouter') {
+      const models = await listOpenRouterModelInfos(requireKey(keys.openrouter, 'OpenRouter'), signal)
+      return { ok: true, models: models.map((model) => model.id) }
     }
     const response = await fetchProvider(settings, keys, MODEL_LIST_TIMEOUT_MS, 'models', signal)
     const json = (await response.json()) as unknown

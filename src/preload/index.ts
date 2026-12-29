@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AiSettings, ChatGptPublicStatus, HwpxStructuredExtract, PatchOp, PromptTemplate } from '../shared/types'
+import type { AiSettings, ChatGptPublicStatus, HwpxStructuredExtract, OpenRouterPublicStatus, PatchOp, PromptTemplate } from '../shared/types'
 
 const api = {
   openDocument: () => ipcRenderer.invoke('dialog:openDocument'),
@@ -23,6 +23,11 @@ const api = {
     ipcRenderer.invoke('chatgpt:signOut') as Promise<{ ok: boolean; status: ChatGptPublicStatus; revocationConfirmed: boolean; message?: string }>,
   chatgptWelcomeSeen: () => ipcRenderer.invoke('chatgpt:welcomeSeen') as Promise<ChatGptPublicStatus>,
   chatgptOpenUsage: () => ipcRenderer.invoke('chatgpt:openUsage') as Promise<boolean>,
+  openrouterStatus: () => ipcRenderer.invoke('openrouter:status') as Promise<OpenRouterPublicStatus>,
+  openrouterSignIn: () =>
+    ipcRenderer.invoke('openrouter:signIn') as Promise<{ ok: boolean; error?: string; status: OpenRouterPublicStatus; settings: AiSettings }>,
+  openrouterCancelSignIn: () => ipcRenderer.invoke('openrouter:cancelSignIn') as Promise<OpenRouterPublicStatus>,
+  openrouterDisconnect: () => ipcRenderer.invoke('openrouter:disconnect') as Promise<{ ok: boolean; status: OpenRouterPublicStatus }>,
   listProjects: () => ipcRenderer.invoke('projects:list'),
   createProject: (name: string) => ipcRenderer.invoke('projects:create', name),
   loadProject: (id: string) => ipcRenderer.invoke('projects:load', id),
