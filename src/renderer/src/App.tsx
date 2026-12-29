@@ -8,8 +8,18 @@ import { isAllowedOllamaBaseUrl } from '../../shared/ai/ollama-url'
 import { isAllowedHttpBaseUrl } from '../../shared/ai/http-url'
 import { mergeOpenRouterLoginSettings } from '../../shared/ai/openrouter-settings'
 import { renderDocumentPages } from './rhwp-viewer'
+import {
+  assistantBubbleText,
+  beginChatTurn,
+  emptyChatUsageLabel,
+  hasRequiredAiCredentials,
+  markAssistantProposalNotice,
+  rollbackChatTurn,
+  shouldSubmitComposerKey,
+  type ChatHistoryItem
+} from '../../shared/ai/chat-ui'
 
-type ChatItem = { role: 'user' | 'assistant'; content: string }
+type ChatItem = ChatHistoryItem
 type Proposal = { ops: PatchOp[]; raw: string }
 type LastChatRequest = {
   messages: Array<{ role: 'user' | 'assistant'; content: string }>
@@ -77,6 +87,8 @@ export default function App() {
   const [permGuide, setPermGuide] = useState('')
   const [settings, setSettings] = useState<AiSettings>(DEFAULT_AI_SETTINGS)
   const [keys, setKeys] = useState<Record<string, string>>({})
+  const [keysPresent, setKeysPresent] = useState<Record<string, boolean>>({})
+  const [templatesOpen, setTemplatesOpen] = useState(false)
   const [models, setModels] = useState<string[]>([])
   const [modelListError, setModelListError] = useState('')
   const [connectionStatus, setConnectionStatus] = useState('')
@@ -100,6 +112,7 @@ export default function App() {
   const streamGenRef = useRef(0)
   const lastRequestRef = useRef<LastChatRequest | null>(null)
   const chatRef = useRef<ChatItem[]>([])
+  const chatLogRef = useRef<HTMLDivElement>(null)
   const proposalFromStreamRef = useRef(false)
   const acceptChunksRef = useRef(false)
   chatRef.current = chat
@@ -113,8 +126,9 @@ export default function App() {
   const currentSvg = svgs[page] ?? ''
 
   useEffect(() => {
-    window.hanEditor.getSettings().then((res: { settings: AiSettings; chatgpt?: ChatGptPublicStatus; openrouter?: OpenRouterPublicStatus }) => {
+    window.hanEditor.getSettings().then((res: { settings: AiSettings; keysPresent?: Record<string, boolean>; chatgpt?: ChatGptPublicStatus; openrouter?: OpenRouterPublicStatus }) => {
       setSettings(res.settings)
+      if (res.keysPresent) setKeysPresent(res.keysPresent)
       if (res.chatgpt) {
         setChatgptStatus(res.chatgpt)
         if (res.chatgpt.signedIn && res.chatgpt.planUsageEnabled && !res.chatgpt.welcomeSeen) setChatgptWelcomeOpen(true)
@@ -128,6 +142,12 @@ export default function App() {
   useEffect(() => {
     void window.hanEditor.setDirty(dirty)
   }, [dirty])
+
+  useEffect(() => {
+    const log = chatLogRef.current
+    if (!log || rightTab !== 'chat') return
+    log.scrollTop = log.scrollHeight
+  }, [chat, proposal, proposalPreviews, streaming, chatError, rightTab])
 
   useEffect(() => {
     if (!proposal) {
@@ -168,6 +188,7 @@ export default function App() {
         streamedOpsRef.current = [...streamedOpsRef.current, op]
         proposalFromStreamRef.current = true
         setProposal({ ops: streamedOpsRef.current, raw: c.toolName })
+        setChat((prev) => markAssistantProposalNotice(prev))
       }
       if (c.type === 'error') {
         const message = c.error ?? 'AI 오류'
@@ -183,12 +204,7 @@ export default function App() {
   function rollbackFailedStream(message: string) {
     acceptChunksRef.current = false
     streamGenRef.current += 1
-    setChat((prev) => {
-      const next = [...prev]
-      const last = next[next.length - 1]
-      if (last?.role === 'assistant') next.pop()
-      return next
-    })
+    setChat((prev) => rollbackChatTurn(prev))
     streamedOpsRef.current = []
     if (proposalFromStreamRef.current) {
       setProposal(null)
@@ -378,15 +394,22 @@ export default function App() {
     const userText = (retry ? lastRequestRef.current?.userText : overrideText ?? draft)?.trim() ?? ''
     if (!userText || streaming) return
     if (!overrideText && !retry) setDraft('')
-    const history = retry
-      ? (lastRequestRef.current?.messages ?? [])
-      : [...chatRef.current, { role: 'user' as const, content: userText }]
-    lastRequestRef.current = { messages: history, migratePrior: retry ? Boolean(lastRequestRef.current?.migratePrior) : migratePrior, userText }
+    const turn = beginChatTurn({
+      screenChat: chatRef.current,
+      userText,
+      retry,
+      retryRequestMessages: retry ? lastRequestRef.current?.messages : undefined
+    })
+    lastRequestRef.current = {
+      messages: turn.requestMessages,
+      migratePrior: retry ? Boolean(lastRequestRef.current?.migratePrior) : migratePrior,
+      userText
+    }
     const gen = ++streamGenRef.current
     acceptChunksRef.current = true
     setChatError('')
     setCanRetry(false)
-    setChat([...history, { role: 'assistant', content: '' }])
+    setChat(turn.screenChat)
     setStreaming(true)
     streamedOpsRef.current = []
     proposalFromStreamRef.current = false
@@ -395,7 +418,7 @@ export default function App() {
         projectId: project?.id,
         presetId: presetId || undefined,
         migratePrior: lastRequestRef.current.migratePrior,
-        messages: history
+        messages: turn.requestMessages
       })
       if (streamGenRef.current !== gen) return
       acceptChunksRef.current = false
@@ -406,6 +429,7 @@ export default function App() {
         if (ops.length) {
           proposalFromStreamRef.current = true
           setProposal({ ops, raw: last?.content ?? '' })
+          return markAssistantProposalNotice(prev)
         }
         return prev
       })
@@ -547,6 +571,14 @@ export default function App() {
     }))
   }, [changes, activeChange])
 
+  const aiCredentialsReady = hasRequiredAiCredentials({
+    settings,
+    keysPresent,
+    chatgpt: chatgptStatus,
+    openrouter: openrouterStatus
+  })
+  const aiUsageLabel = emptyChatUsageLabel(settings)
+
   return (
     <div className="app" onPaste={(e) => {
       if (e.clipboardData?.files?.length) void pasteImage()
@@ -671,103 +703,149 @@ export default function App() {
               )}
             </div>
           ) : (
-            <div className="right-body">
-              <div className="row">
-                <label className="field">프롬프트 프리셋
+            <div className="right-body chat-body">
+              <div className="chat-toolbar">
+                <label className="chat-preset-field">프리셋
                   <select value={presetId} onChange={(e) => setPresetId(e.target.value)}>
                     <option value="">기본</option>
                     {templates.map((tpl) => <option key={tpl.id} value={tpl.id}>{tpl.name}</option>)}
                   </select>
                 </label>
-                <button onClick={() => setPresetId(BUILTIN_PROMPT_PRESET_IDS.koreanBullet)}>공문 개조식</button>
-                <button onClick={() => void migratePriorDeliverable()}>이전 제출본 이관</button>
+                <button type="button" onClick={() => setPresetId(BUILTIN_PROMPT_PRESET_IDS.koreanBullet)}>공문 개조식</button>
+                <button type="button" onClick={() => void migratePriorDeliverable()}>이전 제출본 이관</button>
+                <button type="button" onClick={() => setTemplatesOpen((open) => !open)}>
+                  {templatesOpen ? '템플릿 닫기' : '템플릿'}
+                </button>
               </div>
-              <div className="card">
-                <strong>사용자 프롬프트 템플릿</strong>
-                <label className="field">이름
-                  <input value={templateName} onChange={(e) => setTemplateName(e.target.value)} />
-                </label>
-                <label className="field">본문
-                  <textarea value={templateBody} onChange={(e) => setTemplateBody(e.target.value)} />
-                </label>
-                <div className="row">
-                  <button onClick={async () => {
-                    try {
-                      await window.hanEditor.savePromptTemplate({ id: editingTemplateId || undefined, name: templateName, body: templateBody })
-                      setTemplates(await window.hanEditor.listPromptTemplates())
-                      setTemplateName('')
-                      setTemplateBody('')
-                      setEditingTemplateId('')
-                    } catch (error) {
-                      showError(error, '템플릿을 저장하지 못했습니다.')
-                    }
-                  }}>{editingTemplateId ? '템플릿 수정' : '템플릿 저장'}</button>
-                </div>
-                {templates.filter((tpl) => !tpl.builtin).map((tpl) => (
-                  <div key={tpl.id} className="row">
-                    <span>{tpl.name}</span>
-                    <button onClick={() => { setPresetId(tpl.id); setEditingTemplateId(tpl.id); setTemplateName(tpl.name); setTemplateBody(tpl.body) }}>편집</button>
-                    <button onClick={async () => setTemplates(await window.hanEditor.deletePromptTemplate(tpl.id))}>삭제</button>
-                  </div>
-                ))}
-              </div>
-              <div className="chat-log">
-                {chat.map((m, i) => <div key={i} className={`bubble ${m.role}`}>{m.content}</div>)}
-              </div>
-              {proposal && (
-                <div className="card">
-                  <strong>패치 제안</strong>
-                  {proposal.ops.map((op, i) => {
-                    const preview = proposalPreviews[i] ?? localProposalPreview(op)
-                    const parts = diffText(preview.before, preview.after)
-                    return (
-                      <label key={`${op.type}-${i}`} className="proposal-item">
-                        <input
-                          type="checkbox"
-                          checked={proposalSelected[i] !== false}
-                          onChange={(e) => {
-                            setProposalSelected((prev) => {
-                              const next = prev.length === proposal.ops.length ? [...prev] : allSelected(proposal.ops.length)
-                              next[i] = e.target.checked
-                              return next
-                            })
-                          }}
-                        />
-                        <div>
-                          <div className="muted">{op.type} {preview.nodeId}</div>
-                          <div className="proposal-diff">
-                            <div><span className="muted">Before</span> {preview.before || '(없음)'}</div>
-                            <div><span className="muted">After</span> {preview.after || '(삭제)'}</div>
-                            <div className="proposal-diff-parts">
-                              {parts.map((part, partIndex) => (
-                                <span key={partIndex} className={part.type === 'delete' ? 'diff-del' : part.type === 'insert' ? 'diff-add' : undefined}>
-                                  {part.text}
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-                        </div>
-                      </label>
-                    )
-                  })}
+              {templatesOpen && (
+                <div className="card chat-templates">
+                  <strong>사용자 프롬프트 템플릿</strong>
+                  <label className="field">이름
+                    <input value={templateName} onChange={(e) => setTemplateName(e.target.value)} />
+                  </label>
+                  <label className="field">본문
+                    <textarea value={templateBody} onChange={(e) => setTemplateBody(e.target.value)} />
+                  </label>
                   <div className="row">
-                    <button onClick={() => void applyProposal()}>선택 항목 적용</button>
-                    <button onClick={() => setProposal(null)}>거절</button>
+                    <button onClick={async () => {
+                      try {
+                        await window.hanEditor.savePromptTemplate({ id: editingTemplateId || undefined, name: templateName, body: templateBody })
+                        setTemplates(await window.hanEditor.listPromptTemplates())
+                        setTemplateName('')
+                        setTemplateBody('')
+                        setEditingTemplateId('')
+                      } catch (error) {
+                        showError(error, '템플릿을 저장하지 못했습니다.')
+                      }
+                    }}>{editingTemplateId ? '템플릿 수정' : '템플릿 저장'}</button>
                   </div>
+                  {templates.filter((tpl) => !tpl.builtin).map((tpl) => (
+                    <div key={tpl.id} className="row">
+                      <span>{tpl.name}</span>
+                      <button onClick={() => { setPresetId(tpl.id); setEditingTemplateId(tpl.id); setTemplateName(tpl.name); setTemplateBody(tpl.body) }}>편집</button>
+                      <button onClick={async () => setTemplates(await window.hanEditor.deletePromptTemplate(tpl.id))}>삭제</button>
+                    </div>
+                  ))}
                 </div>
               )}
+              <div className="chat-log" ref={chatLogRef}>
+                {chat.length === 0 && !proposal && (
+                  <div className="chat-empty">
+                    <p>아직 대화가 없습니다. 서식 작성을 지시해 보세요.</p>
+                    <p className="muted">{aiUsageLabel}</p>
+                    {!aiCredentialsReady && (
+                      <p className="muted">AI 연결이 없습니다. 설정에서 제공자와 모델을 연결해 주세요.</p>
+                    )}
+                    <button type="button" onClick={() => setSettingsOpen(true)}>AI 설정 열기</button>
+                  </div>
+                )}
+                {chat.map((m, i) => {
+                  const display = m.role === 'assistant'
+                    ? assistantBubbleText({
+                      content: m.content,
+                      streaming,
+                      isLast: i === chat.length - 1,
+                      notice: m.notice
+                    })
+                    : { text: m.content, placeholder: false }
+                  return (
+                    <div key={i} className={`bubble ${m.role}${display.placeholder ? ' placeholder' : ''}`}>
+                      {display.text}
+                    </div>
+                  )
+                })}
+                {proposal && (
+                  <div className="card">
+                    <strong>패치 제안</strong>
+                    {proposal.ops.map((op, i) => {
+                      const preview = proposalPreviews[i] ?? localProposalPreview(op)
+                      const parts = diffText(preview.before, preview.after)
+                      return (
+                        <label key={`${op.type}-${i}`} className="proposal-item">
+                          <input
+                            type="checkbox"
+                            checked={proposalSelected[i] !== false}
+                            onChange={(e) => {
+                              setProposalSelected((prev) => {
+                                const next = prev.length === proposal.ops.length ? [...prev] : allSelected(proposal.ops.length)
+                                next[i] = e.target.checked
+                                return next
+                              })
+                            }}
+                          />
+                          <div>
+                            <div className="muted">{op.type} {preview.nodeId}</div>
+                            <div className="proposal-diff">
+                              <div><span className="muted">Before</span> {preview.before || '(없음)'}</div>
+                              <div><span className="muted">After</span> {preview.after || '(삭제)'}</div>
+                              <div className="proposal-diff-parts">
+                                {parts.map((part, partIndex) => (
+                                  <span key={partIndex} className={part.type === 'delete' ? 'diff-del' : part.type === 'insert' ? 'diff-add' : undefined}>
+                                    {part.text}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        </label>
+                      )
+                    })}
+                    <div className="row">
+                      <button onClick={() => void applyProposal()}>선택 항목 적용</button>
+                      <button onClick={() => setProposal(null)}>거절</button>
+                    </div>
+                  </div>
+                )}
+              </div>
               {settings.provider === 'chatgpt' && chatgptStatus.signedIn && chatgptStatus.planUsageEnabled && (
                 <div className="chatgpt-plan-row">
                   <span>Using ChatGPT plan</span>
                   <button type="button" onClick={() => void window.hanEditor.chatgptOpenUsage()}>Manage usage</button>
                 </div>
               )}
-              <textarea className="composer" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="예: 참고 자료를 바탕으로 과제명과 수행기관 칸을 채워 주세요." />
-              {chatError && <div className="error-banner"><span>{chatError}</span></div>}
-              <div className="row">
-                <button onClick={() => void sendChat()} disabled={streaming}>보내기</button>
-                <button onClick={() => void cancelChat()} disabled={!streaming}>취소</button>
-                <button onClick={() => void sendChat(undefined, false, true)} disabled={streaming || !canRetry}>재시도</button>
+              <div className="chat-composer-bar">
+                <textarea
+                  className="composer"
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (!shouldSubmitComposerKey({
+                      key: e.key,
+                      shiftKey: e.shiftKey,
+                      isComposing: e.nativeEvent.isComposing,
+                      keyCode: e.keyCode
+                    })) return
+                    e.preventDefault()
+                    void sendChat()
+                  }}
+                  placeholder="예: 참고 자료를 바탕으로 과제명과 수행기관 칸을 채워 주세요."
+                />
+                {chatError && <div className="error-banner"><span>{chatError}</span></div>}
+                <div className="row">
+                  <button onClick={() => void sendChat()} disabled={streaming}>보내기</button>
+                  <button onClick={() => void cancelChat()} disabled={!streaming}>취소</button>
+                  <button onClick={() => void sendChat(undefined, false, true)} disabled={streaming || !canRetry}>재시도</button>
+                </div>
               </div>
             </div>
           )}
@@ -941,6 +1019,11 @@ export default function App() {
                   showError(new Error(result.error ?? 'API 키를 저장하지 못했습니다.'), '설정 저장 실패')
                   return
                 }
+                const latest = await window.hanEditor.getSettings() as { settings: AiSettings; keysPresent?: Record<string, boolean>; chatgpt?: ChatGptPublicStatus; openrouter?: OpenRouterPublicStatus }
+                setSettings(latest.settings)
+                if (latest.keysPresent) setKeysPresent(latest.keysPresent)
+                if (latest.chatgpt) setChatgptStatus(latest.chatgpt)
+                if (latest.openrouter) setOpenrouterStatus(latest.openrouter)
                 setSettingsOpen(false)
               }}>저장</button>
               <button onClick={() => setSettingsOpen(false)}>닫기</button>

@@ -49,13 +49,32 @@ button { cursor: pointer; }
 .right-tabs button { border: 1px solid var(--line); background: white; border-radius: 999px; padding: 4px 10px; }
 .right-tabs button.active { background: var(--accent); color: white; border-color: var(--accent); }
 .right-body { flex: 1; overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.right-body.chat-body { overflow: hidden; min-height: 0; gap: 8px; }
 .card { border: 1px solid var(--line); border-radius: 10px; padding: 10px; background: white; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .muted { color: var(--muted); font-size: 12px; }
-.chat-log { display: flex; flex-direction: column; gap: 8px; }
+.chat-toolbar {
+  display: flex; gap: 6px; align-items: center; flex-wrap: wrap; flex-shrink: 0;
+}
+.chat-toolbar button { padding: 4px 8px; white-space: nowrap; }
+.chat-preset-field {
+  display: flex; align-items: center; gap: 6px; font-size: 13px; min-width: 0; flex: 1;
+}
+.chat-preset-field select { min-width: 0; flex: 1; }
+.chat-templates { flex-shrink: 0; max-height: 38%; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+.chat-log {
+  display: flex; flex-direction: column; gap: 8px;
+  flex: 1; min-height: 0; overflow: auto;
+}
+.chat-empty {
+  margin: auto 0; padding: 18px 8px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start;
+}
+.chat-empty p { margin: 0; }
+.chat-composer-bar { flex-shrink: 0; display: flex; flex-direction: column; gap: 8px; }
 .bubble { padding: 8px 10px; border-radius: 10px; white-space: pre-wrap; }
 .bubble.user { background: #e8f1fb; align-self: flex-end; }
 .bubble.assistant { background: #f3efe6; }
+.bubble.placeholder { color: var(--muted); font-style: italic; }
 textarea.composer { width: 100%; min-height: 84px; resize: vertical; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
 .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: flex; align-items: center; justify-content: center; }
 .modal { width: min(560px, 92vw); background: white; border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
