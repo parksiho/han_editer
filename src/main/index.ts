@@ -8,7 +8,7 @@ import { ChatGptSession } from '../shared/ai/chatgpt-session'
 import { CHATGPT_USAGE_SETTINGS_URL } from '../shared/ai/chatgpt-constants'
 import { redactUnknown } from '../shared/ai/chatgpt-redact'
 import { OpenRouterSession, type OpenRouterKeyStore } from '../shared/ai/openrouter-session'
-import { listOpenRouterModelInfos, resolveOpenRouterModel } from '../shared/ai/openrouter-models'
+import { assignDefaultOpenRouterModel, listOpenRouterModelInfos } from '../shared/ai/openrouter-models'
 import { OPENROUTER_KEY_STORE_ID } from '../shared/ai/openrouter-constants'
 import { redactOpenRouterUnknown } from '../shared/ai/openrouter-redact'
 import { loadHwpxPackage, saveHwpxPackage } from '../shared/hwpx/package'
@@ -140,20 +140,13 @@ function openrouter(): OpenRouterSession {
 }
 
 async function ensureOpenRouterDefaultModel(): Promise<AiSettings> {
-  const settings = loadSettings()
-  if (settings.openrouterModel.trim()) return settings
   const key = openrouter().getApiKey()
-  if (!key) return settings
-  try {
-    const models = await listOpenRouterModelInfos(key)
-    const picked = resolveOpenRouterModel(settings.openrouterModel, models)
-    if (!picked || picked === settings.openrouterModel) return settings
-    const next = { ...settings, openrouterModel: picked }
-    saveSettings(next)
-    return loadSettings()
-  } catch {
-    return settings
-  }
+  if (!key) return loadSettings()
+  return assignDefaultOpenRouterModel({
+    loadSettings,
+    saveSettings,
+    listModels: () => listOpenRouterModelInfos(key)
+  })
 }
 
 async function chatgptAccessTokenFor(settings: AiSettings): Promise<string | undefined> {

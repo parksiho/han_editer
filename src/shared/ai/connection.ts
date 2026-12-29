@@ -6,7 +6,7 @@ import { ProviderHttpError, toKoreanProviderError } from './provider-errors'
 import { safeFetch } from './safe-fetch'
 import type { ProviderKeys } from './providers'
 import { listChatGptModels } from './chatgpt-responses'
-import { OPENROUTER_MODELS_URL } from './openrouter-constants'
+import { OPENROUTER_KEY_URL, OPENROUTER_MODELS_URL } from './openrouter-constants'
 import { listOpenRouterModelInfos } from './openrouter-models'
 import { assertOpenRouterUrl } from './openrouter-oauth'
 
@@ -59,7 +59,7 @@ function resolveProviderRequest(settings: AiSettings, keys: ProviderKeys, kind: 
   }
   if (provider === 'openrouter') {
     return {
-      url: assertOpenRouterUrl(OPENROUTER_MODELS_URL, 'models'),
+      url: assertOpenRouterUrl(kind === 'test' ? OPENROUTER_KEY_URL : OPENROUTER_MODELS_URL, kind === 'test' ? 'key' : 'models'),
       headers: { Authorization: `Bearer ${requireKey(keys.openrouter, 'OpenRouter')}` }
     }
   }

@@ -1,9 +1,11 @@
+import { createTimeoutController, isAbortError } from './abort'
 import { startLoopbackListener, type LoopbackListener } from './chatgpt-loopback'
 import {
   OPENROUTER_APP_NAME,
   OPENROUTER_BIND_HOST,
   OPENROUTER_CALLBACK_HOST,
   OPENROUTER_CALLBACK_PATH_PREFIX,
+  OPENROUTER_EXCHANGE_TIMEOUT_MS,
   OPENROUTER_SIGN_IN_TIMEOUT_MS
 } from './openrouter-constants'
 import {
@@ -39,11 +41,13 @@ export interface OpenRouterSessionDeps {
 export interface OpenRouterSignInOptions {
   signal?: AbortSignal
   timeoutMs?: number
+  exchangeTimeoutMs?: number
 }
 
 export class OpenRouterSession {
   private activeListener: LoopbackListener | null = null
   private signInAbort: AbortController | null = null
+  private signInGeneration = 0
 
   constructor(private readonly deps: OpenRouterSessionDeps) {}
 
@@ -59,6 +63,7 @@ export class OpenRouterSession {
   }
 
   cancelSignIn(): void {
+    this.signInGeneration += 1
     this.signInAbort?.abort()
     void this.activeListener?.close()
   }
@@ -74,6 +79,7 @@ export class OpenRouterSession {
       throw new Error('OS 보안 저장소(safeStorage)를 사용할 수 없어 OpenRouter 로그인을 진행하지 않습니다. 평문 저장은 허용되지 않습니다.')
     }
     this.cancelSignIn()
+    const generation = this.signInGeneration
     const abort = new AbortController()
     this.signInAbort = abort
     const onOuterAbort = () => abort.abort()
@@ -100,6 +106,7 @@ export class OpenRouterSession {
     this.activeListener = listener
     void listener.result.catch(() => undefined)
 
+    let exchangeTimeout: ReturnType<typeof createTimeoutController> | null = null
     try {
       const authUrl = buildOpenRouterAuthorizationUrl({
         callbackUrl: listener.redirectUri,
@@ -121,20 +128,35 @@ export class OpenRouterSession {
       if (!callback.code) {
         throw new Error('OpenRouter 로그인 콜백에 authorization code가 없습니다.')
       }
+      exchangeTimeout = createTimeoutController(options.exchangeTimeoutMs ?? OPENROUTER_EXCHANGE_TIMEOUT_MS, abort.signal)
       const key = await exchangeOpenRouterCode(
-        { code: callback.code, codeVerifier: pkce.verifier },
+        { code: callback.code, codeVerifier: pkce.verifier, signal: exchangeTimeout.signal },
         this.fetchImpl()
       )
+      if (!this.isCurrentAttempt(generation, abort)) {
+        throw Object.assign(new Error('OpenRouter 로그인이 취소되었습니다.'), { name: 'AbortError' })
+      }
       this.deps.store.saveKey(key)
       return this.getPublicStatus()
     } catch (error) {
+      if (exchangeTimeout?.timedOut()) {
+        throw new Error('OpenRouter 키 교환 시간이 초과되었습니다. 다시 시도해 주세요.')
+      }
+      if (abort.signal.aborted || isAbortError(error) || !this.isCurrentAttempt(generation, abort)) {
+        throw new Error('OpenRouter 로그인이 취소되었습니다.')
+      }
       throw new Error(redactOpenRouterUnknown(error))
     } finally {
+      exchangeTimeout?.cleanup()
       options.signal?.removeEventListener('abort', onOuterAbort)
       await listener.close().catch(() => undefined)
       if (this.activeListener === listener) this.activeListener = null
       if (this.signInAbort === abort) this.signInAbort = null
     }
+  }
+
+  private isCurrentAttempt(generation: number, abort: AbortController): boolean {
+    return this.signInGeneration === generation && this.signInAbort === abort && !abort.signal.aborted
   }
 
   private fetchImpl(): typeof fetch {

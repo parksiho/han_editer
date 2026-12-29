@@ -94,7 +94,7 @@ function exchangeError(status: number, body: Record<string, unknown>): OpenRoute
 }
 
 export async function exchangeOpenRouterCode(
-  input: { code: string; codeVerifier: string },
+  input: { code: string; codeVerifier: string; signal?: AbortSignal },
   fetchImpl: typeof fetch = safeFetch as typeof fetch
 ): Promise<string> {
   const url = assertOpenRouterUrl(OPENROUTER_KEYS_URL, 'auth/keys')
@@ -104,6 +104,7 @@ export async function exchangeOpenRouterCode(
       Accept: 'application/json',
       'Content-Type': 'application/json'
     },
+    signal: input.signal,
     body: JSON.stringify({
       code: input.code,
       code_verifier: input.codeVerifier,

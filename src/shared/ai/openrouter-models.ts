@@ -1,3 +1,4 @@
+import type { AiSettings } from '../types'
 import { MODEL_LIST_TIMEOUT_MS, createTimeoutController } from './abort'
 import { OPENROUTER_MODELS_URL } from './openrouter-constants'
 import { assertOpenRouterUrl } from './openrouter-oauth'
@@ -38,6 +39,26 @@ export function pickDefaultOpenRouterToolModel(models: OpenRouterModelInfo[]): s
 export function resolveOpenRouterModel(current: string, models: OpenRouterModelInfo[]): string {
   if (current.trim()) return current
   return pickDefaultOpenRouterToolModel(models)
+}
+
+export async function assignDefaultOpenRouterModel(options: {
+  loadSettings: () => AiSettings
+  saveSettings: (settings: AiSettings) => void
+  listModels: () => Promise<OpenRouterModelInfo[]>
+}): Promise<AiSettings> {
+  const initial = options.loadSettings()
+  if (initial.openrouterModel.trim()) return initial
+  try {
+    const models = await options.listModels()
+    const latest = options.loadSettings()
+    if (latest.openrouterModel.trim()) return latest
+    const picked = resolveOpenRouterModel(latest.openrouterModel, models)
+    if (!picked) return latest
+    options.saveSettings({ ...latest, openrouterModel: picked })
+    return options.loadSettings()
+  } catch {
+    return options.loadSettings()
+  }
 }
 
 export async function listOpenRouterModelInfos(

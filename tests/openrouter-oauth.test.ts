@@ -1,6 +1,8 @@
 import { connect } from 'node:net'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DEFAULT_AI_SETTINGS } from '../src/shared/types'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { DEFAULT_AI_SETTINGS, type AiSettings } from '../src/shared/types'
 import { startLoopbackListener } from '../src/shared/ai/chatgpt-loopback'
 import { listProviderModels, testProviderConnection } from '../src/shared/ai/connection'
 import { streamChat } from '../src/shared/ai/providers'
@@ -8,11 +10,13 @@ import {
   OPENROUTER_API_BASE,
   OPENROUTER_AUTH_URL,
   OPENROUTER_CALLBACK_HOST,
+  OPENROUTER_KEY_URL,
   OPENROUTER_KEYS_URL,
   OPENROUTER_MODELS_URL,
   OPENROUTER_ORIGIN
 } from '../src/shared/ai/openrouter-constants'
-import { parseOpenRouterModels, pickDefaultOpenRouterToolModel, resolveOpenRouterModel } from '../src/shared/ai/openrouter-models'
+import { assignDefaultOpenRouterModel, parseOpenRouterModels, pickDefaultOpenRouterToolModel, resolveOpenRouterModel } from '../src/shared/ai/openrouter-models'
+import { mergeOpenRouterLoginSettings } from '../src/shared/ai/openrouter-settings'
 import {
   assertOpenRouterUrl,
   buildOpenRouterAuthorizationUrl,
@@ -25,8 +29,10 @@ import { OpenRouterSession, type OpenRouterKeyStore } from '../src/shared/ai/ope
 const API_KEY = 'sk-or-v1-test-secret-key-aaa111'
 const AUTH_CODE = 'openrouter-auth-code-secret-bbb222'
 const VERIFIER_LEAK = 'pkce-verifier-should-never-leak-ccc333'
+const originalFetch = globalThis.fetch
 
 afterEach(() => {
+  globalThis.fetch = originalFetch
   vi.restoreAllMocks()
   vi.useRealTimers()
 })
@@ -284,6 +290,15 @@ describe('OpenRouter OAuth PKCE login and OpenAI-compatible inference', () => {
       seen.push(url)
       expect(new URL(url).origin).toBe(OPENROUTER_ORIGIN)
       expect((init?.headers as Record<string, string>).Authorization).toBe(`Bearer ${API_KEY}`)
+      if (url === OPENROUTER_KEY_URL) {
+        return jsonResponse({
+          data: {
+            label: 'sk-or-v1-au7...890',
+            creator_user_id: 'user_secret_should_not_leak',
+            usage: 25.5
+          }
+        })
+      }
       if (url === OPENROUTER_MODELS_URL) {
         return jsonResponse({
           data: [
@@ -365,5 +380,207 @@ describe('OpenRouter OAuth PKCE login and OpenAI-compatible inference', () => {
     expect(failed.at(-1)?.error ?? '').not.toContain(API_KEY)
     expect(redactOpenRouterSecrets(`Bearer ${API_KEY} code=${AUTH_CODE} code_verifier=${VERIFIER_LEAK}`)).not.toContain(API_KEY)
     expect(redactOpenRouterSecrets(`https://openrouter.ai/auth?callback_url=http://127.0.0.1:1/callback/tok&code=${AUTH_CODE}`)).not.toContain(AUTH_CODE)
+  })
+
+  it('keeps the current provider and only applies openrouterModel after login', () => {
+    const current: AiSettings = {
+      ...DEFAULT_AI_SETTINGS,
+      provider: 'openai',
+      openaiModel: 'gpt-4o-mini',
+      openrouterModel: ''
+    }
+    const incoming: AiSettings = {
+      ...DEFAULT_AI_SETTINGS,
+      provider: 'openrouter',
+      openaiModel: 'saved-openai',
+      openrouterModel: 'openai/gpt-4o-mini'
+    }
+    const merged = mergeOpenRouterLoginSettings(current, incoming)
+    expect(merged.provider).toBe('openai')
+    expect(merged.openaiModel).toBe('gpt-4o-mini')
+    expect(merged.openrouterModel).toBe('openai/gpt-4o-mini')
+
+    const app = readFileSync(join(process.cwd(), 'src/renderer/src/App.tsx'), 'utf8')
+    expect(app).toContain('mergeOpenRouterLoginSettings(current, result.settings)')
+    expect(app).not.toMatch(/setSettings\(result\.settings\)/)
+  })
+
+  it('reloads settings after model listing and does not overwrite a model chosen meanwhile', async () => {
+    let stored: AiSettings = { ...DEFAULT_AI_SETTINGS, provider: 'openrouter', openrouterModel: '' }
+    const assigned = await assignDefaultOpenRouterModel({
+      loadSettings: () => stored,
+      saveSettings: (settings) => {
+        stored = settings
+      },
+      listModels: async () => {
+        stored = { ...stored, provider: 'openai', openrouterModel: 'user/kept-model' }
+        return [
+          { id: 'plain/model', supportsTools: false },
+          { id: 'openai/gpt-4o-mini', supportsTools: true }
+        ]
+      }
+    })
+    expect(assigned.openrouterModel).toBe('user/kept-model')
+    expect(assigned.provider).toBe('openai')
+    expect(stored.openrouterModel).toBe('user/kept-model')
+
+    stored = { ...DEFAULT_AI_SETTINGS, provider: 'openrouter', openaiModel: 'keep-openai', openrouterModel: '' }
+    const picked = await assignDefaultOpenRouterModel({
+      loadSettings: () => stored,
+      saveSettings: (settings) => {
+        stored = settings
+      },
+      listModels: async () => [{ id: 'openai/gpt-4o-mini', supportsTools: true }]
+    })
+    expect(picked.openrouterModel).toBe('openai/gpt-4o-mini')
+    expect(picked.openaiModel).toBe('keep-openai')
+    expect(picked.provider).toBe('openrouter')
+  })
+
+  it('tests OpenRouter keys against /api/v1/key and keeps model listing on /api/v1/models', async () => {
+    const seen: string[] = []
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = String(input)
+      seen.push(url)
+      expect((init?.headers as Record<string, string>).Authorization).toBe(`Bearer ${API_KEY}`)
+      if (url === OPENROUTER_KEY_URL) {
+        return jsonResponse({
+          data: {
+            label: 'sk-or-v1-au7...890',
+            creator_user_id: 'user_secret_should_not_leak',
+            limit_remaining: 74.5
+          }
+        })
+      }
+      if (url === OPENROUTER_MODELS_URL) {
+        return jsonResponse({ data: [{ id: 'openai/gpt-4o-mini', supported_parameters: ['tools'] }] })
+      }
+      return jsonResponse({ error: 'unexpected' }, 500)
+    }) as typeof fetch
+
+    const settings = { ...DEFAULT_AI_SETTINGS, provider: 'openrouter' as const, openrouterModel: 'openai/gpt-4o-mini' }
+    const tested = await testProviderConnection(settings, { openrouter: API_KEY })
+    expect(tested.ok).toBe(true)
+    expect(tested.message).toMatch(/연결 성공/)
+    expect(JSON.stringify(tested)).not.toContain(API_KEY)
+    expect(JSON.stringify(tested)).not.toContain('user_secret_should_not_leak')
+    expect(JSON.stringify(tested)).not.toContain('limit_remaining')
+    expect(seen).toContain(OPENROUTER_KEY_URL)
+    expect(seen).not.toContain(OPENROUTER_MODELS_URL)
+
+    const listed = await listProviderModels(settings, { openrouter: API_KEY })
+    expect(listed.ok).toBe(true)
+    expect(listed.models).toEqual(['openai/gpt-4o-mini'])
+    expect(seen).toContain(OPENROUTER_MODELS_URL)
+
+    globalThis.fetch = vi.fn(async (input) => {
+      expect(String(input)).toBe(OPENROUTER_KEY_URL)
+      return jsonResponse({ error: { message: API_KEY } }, 401)
+    }) as typeof fetch
+    const failed = await testProviderConnection(settings, { openrouter: API_KEY })
+    expect(failed.ok).toBe(false)
+    expect(failed.message).toMatch(/OpenRouter 인증|다시 로그인/)
+    expect(failed.message).not.toContain(API_KEY)
+  })
+
+  it('does not save a key when code exchange is cancelled, disconnected, or superseded', async () => {
+    const startHangingExchange = () => {
+      let release: ((value: Response) => void) | undefined
+      let started: (() => void) | undefined
+      const began = new Promise<void>((resolve) => {
+        started = resolve
+      })
+      const fetchImpl: typeof fetch = async (_input, init) => {
+        started?.()
+        return await new Promise<Response>((resolve, reject) => {
+          release = resolve
+          init?.signal?.addEventListener('abort', () => {
+            const error = new Error('aborted')
+            error.name = 'AbortError'
+            reject(error)
+          })
+        })
+      }
+      return {
+        fetchImpl,
+        began,
+        finish: () => release?.(jsonResponse({ key: API_KEY }))
+      }
+    }
+
+    const completeLogin = async (session: OpenRouterSession) => {
+      const pending = session.signIn({ timeoutMs: 5_000, exchangeTimeoutMs: 5_000 })
+      return pending
+    }
+
+    const cancelledStore = memoryStore()
+    const cancelledExchange = startHangingExchange()
+    const cancelled = new OpenRouterSession({
+      store: cancelledStore,
+      fetchImpl: cancelledExchange.fetchImpl,
+      openExternal: async (url) => {
+        const parsed = new URL(url)
+        await fetch(`${parsed.searchParams.get('callback_url')}?code=${AUTH_CODE}&state=${parsed.searchParams.get('state')}`)
+      },
+      startListener: (options) => startLoopbackListener({ ...options, preferredPort: 0 })
+    })
+    const cancelledPending = completeLogin(cancelled)
+    await cancelledExchange.began
+    cancelled.cancelSignIn()
+    cancelledExchange.finish()
+    await expect(cancelledPending).rejects.toThrow(/취소|중단/)
+    expect(cancelledStore.hasKey()).toBe(false)
+
+    const disconnectedStore = memoryStore()
+    const disconnectedExchange = startHangingExchange()
+    const disconnected = new OpenRouterSession({
+      store: disconnectedStore,
+      fetchImpl: disconnectedExchange.fetchImpl,
+      openExternal: async (url) => {
+        const parsed = new URL(url)
+        await fetch(`${parsed.searchParams.get('callback_url')}?code=${AUTH_CODE}&state=${parsed.searchParams.get('state')}`)
+      },
+      startListener: (options) => startLoopbackListener({ ...options, preferredPort: 0 })
+    })
+    const disconnectedPending = completeLogin(disconnected)
+    await disconnectedExchange.began
+    disconnected.disconnect()
+    disconnectedExchange.finish()
+    await expect(disconnectedPending).rejects.toThrow(/취소|중단/)
+    expect(disconnectedStore.hasKey()).toBe(false)
+
+    const supersededStore = memoryStore()
+    let exchangeCount = 0
+    let releaseFirst: ((value: Response) => void) | undefined
+    let firstStarted: (() => void) | undefined
+    const firstBegan = new Promise<void>((resolve) => {
+      firstStarted = resolve
+    })
+    const superseded = new OpenRouterSession({
+      store: supersededStore,
+      fetchImpl: async () => {
+        exchangeCount += 1
+        if (exchangeCount === 1) {
+          firstStarted?.()
+          return await new Promise<Response>((resolve) => {
+            releaseFirst = resolve
+          })
+        }
+        return jsonResponse({ key: `${API_KEY}-second` })
+      },
+      openExternal: async (url) => {
+        const parsed = new URL(url)
+        await fetch(`${parsed.searchParams.get('callback_url')}?code=${AUTH_CODE}&state=${parsed.searchParams.get('state')}`)
+      },
+      startListener: (options) => startLoopbackListener({ ...options, preferredPort: 0 })
+    })
+    const firstPending = superseded.signIn({ timeoutMs: 5_000, exchangeTimeoutMs: 5_000 })
+    await firstBegan
+    const second = await superseded.signIn({ timeoutMs: 5_000, exchangeTimeoutMs: 5_000 })
+    expect(second.connected).toBe(true)
+    releaseFirst?.(jsonResponse({ key: API_KEY }))
+    await expect(firstPending).rejects.toThrow(/취소|중단/)
+    expect(supersededStore.getKey()).toContain('enc:')
+    expect(Buffer.from(supersededStore.getKey().slice(4), 'base64').toString('utf8')).toBe(`${API_KEY}-second`)
   })
 })

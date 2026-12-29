@@ -6,6 +6,7 @@ import { allSelected, diffText, filterSelectedOps, localProposalPreview } from '
 import { extractPatchOpsFromText } from '../../shared/ai/providers'
 import { isAllowedOllamaBaseUrl } from '../../shared/ai/ollama-url'
 import { isAllowedHttpBaseUrl } from '../../shared/ai/http-url'
+import { mergeOpenRouterLoginSettings } from '../../shared/ai/openrouter-settings'
 import { renderDocumentPages } from './rhwp-viewer'
 
 type ChatItem = { role: 'user' | 'assistant'; content: string }
@@ -313,14 +314,16 @@ export default function App() {
     try {
       const result = await window.hanEditor.openrouterSignIn()
       setOpenrouterStatus(result.status)
-      if (result.settings) setSettings(result.settings)
+      if (result.ok && result.settings) {
+        setSettings((current) => mergeOpenRouterLoginSettings(current, result.settings))
+      }
       if (!result.ok) {
         showError(new Error(result.error ?? 'OpenRouter 로그인에 실패했습니다.'), 'OpenRouter 로그인 실패')
         return
       }
       if (result.status.connected) {
         const listed = await window.hanEditor.listModels({
-          settings: { ...(result.settings ?? settings), provider: 'openrouter' },
+          settings: { ...settings, provider: 'openrouter', openrouterModel: result.settings?.openrouterModel ?? settings.openrouterModel },
           keys
         }) as { ok: boolean; models: string[]; error?: string }
         if (!listed.ok) {
