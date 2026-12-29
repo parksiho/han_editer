@@ -26,6 +26,7 @@ import {
 } from '../../shared/hwpx/direct-edit'
 import { REFERENCE_FILE_FORMAT_HINT } from '../../shared/refs/allowed-formats'
 import {
+  appendAssistantText,
   assistantBubbleText,
   beginChatTurn,
   emptyChatUsageLabel,
@@ -224,13 +225,7 @@ export default function App() {
         setStatus(c.text)
       }
       if (c.type === 'text' && c.text) {
-        setChat((prev) => {
-          const next = [...prev]
-          const last = next[next.length - 1]
-          if (last?.role === 'assistant') last.content += c.text
-          else next.push({ role: 'assistant', content: c.text ?? '' })
-          return next
-        })
+        setChat((prev) => appendAssistantText(prev, c.text ?? ''))
       }
       if (c.type === 'tool' && c.toolName) {
         const op = { type: c.toolName, ...(c.toolArgs ?? {}) } as PatchOp
