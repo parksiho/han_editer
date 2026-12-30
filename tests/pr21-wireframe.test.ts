@@ -3,7 +3,8 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { parseWireframeJson, validateWireframeDocument, wireframeDescriptionMarkers } from '../src/shared/wireframe/schema'
 import { sampleLoginWireframeDocument, sampleWireframeDocument, SAMPLE_WIREFRAME_DESCRIPTION } from '../src/shared/wireframe/sample'
-import { renderWireframeSvg } from '../src/shared/wireframe/svg'
+import { renderWireframeSvg, WIREFRAME_INPUT_HEIGHT } from '../src/shared/wireframe/svg'
+import { numberedWireframeCards } from '../src/shared/wireframe/schema'
 import { matchMarkersToDescription } from '../src/shared/capture/description-check'
 import { createSolidPng } from '../src/shared/capture/png-markers'
 import { loadHwpxPackage } from '../src/shared/hwpx/package'
@@ -263,7 +264,7 @@ describe('wireframe schema, svg, and insert', () => {
     expect(validateWireframeDocument(unknown).ok).toBe(false)
 
     const html = structuredClone(login)
-    html.changed.cards[0].title = '<img src=x onerror=alert(1)>'
+    html.changed.cards[0].fields![0].label = '<img src=x onerror=alert(1)>'
     expect(validateWireframeDocument(html).ok).toBe(false)
 
     const svg = renderWireframeSvg(login.changed)
@@ -275,9 +276,17 @@ describe('wireframe schema, svg, and insert', () => {
     expect(svg).not.toMatch(/<\s*script\b/i)
     expect(svg).toContain('Apple SD Gothic Neo')
     expect(svg).not.toContain('사용자명')
+    expect(numberedWireframeCards(login.changed).map((item) => item.n)).toEqual([1, 2, 3])
+
+    const inputHeights = [...svg.matchAll(/<rect [^>]*height="([0-9.]+)"[^>]*fill="#f7f7f7"/g)].map((match) => Number(match[1]))
+    expect(inputHeights.length).toBeGreaterThanOrEqual(2)
+    expect(inputHeights.every((height) => height <= 40 && height >= 32)).toBe(true)
+    expect(WIREFRAME_INPUT_HEIGHT).toBeLessThanOrEqual(40)
+    expect(svg).toContain('아이디 저장')
+    expect((svg.match(/<rect /g) ?? []).length).toBeLessThan(12)
 
     const escaped = structuredClone(login)
-    escaped.changed.cards[0].title = '아이디 & 계정'
+    escaped.changed.cards[0].fields![0].label = '아이디 & 계정'
     const escapedParsed = validateWireframeDocument(escaped)
     expect(escapedParsed.ok).toBe(true)
     if (escapedParsed.ok) {
@@ -285,5 +294,20 @@ describe('wireframe schema, svg, and insert', () => {
       expect(rendered).toContain('아이디 &amp; 계정')
       expect(rendered).not.toContain('아이디 & 계정')
     }
+  })
+
+  it('stacks multiple fields inside one form panel without stretching inputs', () => {
+    const login = sampleLoginWireframeDocument()
+    const parsed = validateWireframeDocument(login)
+    expect(parsed.ok).toBe(true)
+    if (!parsed.ok) return
+    expect(parsed.document.changed.cards).toHaveLength(1)
+    expect(parsed.document.changed.cards[0].fields?.map((field) => field.label)).toEqual(['아이디', '비밀번호', '아이디 저장', '로그인'])
+    const svg = renderWireframeSvg(parsed.document.changed)
+    expect(svg).toContain('아이디')
+    expect(svg).toContain('비밀번호')
+    expect(svg).toContain('로그인')
+    const tallInputs = [...svg.matchAll(/height="([0-9.]+)"/g)].map((match) => Number(match[1])).filter((height) => height > 40 && height < 120)
+    expect(tallInputs).toEqual([])
   })
 })

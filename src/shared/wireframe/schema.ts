@@ -1,7 +1,9 @@
 import { containsExecutableMarkup } from '../capture/marker-schema'
 
-export const WIREFRAME_CARD_TYPES = ['kpi', 'table', 'line', 'bar', 'spark', 'progress', 'input', 'button', 'select', 'checkbox', 'query'] as const
+export const WIREFRAME_CARD_TYPES = ['kpi', 'table', 'line', 'bar', 'spark', 'progress', 'input', 'button', 'select', 'checkbox', 'query', 'form', 'panel'] as const
 export type WireframeCardType = (typeof WIREFRAME_CARD_TYPES)[number]
+export const WIREFRAME_FIELD_TYPES = ['input', 'button', 'select', 'checkbox'] as const
+export type WireframeFieldType = (typeof WIREFRAME_FIELD_TYPES)[number]
 
 export const WIREFRAME_GRID_COLS_MIN = 1
 export const WIREFRAME_GRID_COLS_MAX = 12
@@ -31,6 +33,13 @@ export interface WireframeGrid {
   rows: number
 }
 
+export interface WireframeField {
+  type: WireframeFieldType
+  n?: number
+  label: string
+  items?: string[]
+}
+
 export interface WireframeCard {
   type: WireframeCardType
   n?: number
@@ -45,6 +54,7 @@ export interface WireframeCard {
   rows?: string[][]
   legend?: string[]
   items?: string[]
+  fields?: WireframeField[]
 }
 
 export interface WireframeScreen {
@@ -76,7 +86,8 @@ const SCREEN_KEYS = ['title', 'sidebar', 'topBar', 'grid', 'cards']
 const SIDEBAR_KEYS = ['logo', 'userName', 'items', 'selected']
 const TOPBAR_KEYS = ['temperature', 'humidity', 'time', 'alarm']
 const GRID_KEYS = ['cols', 'rows']
-const CARD_KEYS = ['type', 'n', 'title', 'col', 'row', 'colSpan', 'rowSpan', 'unit', 'compare', 'headers', 'rows', 'legend', 'items']
+const CARD_KEYS = ['type', 'n', 'title', 'col', 'row', 'colSpan', 'rowSpan', 'unit', 'compare', 'headers', 'rows', 'legend', 'items', 'fields']
+const FIELD_KEYS = ['type', 'n', 'label', 'items']
 const DOCUMENT_KEYS = ['existing', 'changed']
 
 function fail(error: string): WireframeParseFailure {
@@ -221,6 +232,32 @@ function readTableRows(value: unknown, field: string, headerCount: number): stri
   return rows
 }
 
+function readField(value: unknown, cardIndex: number, fieldIndex: number, screenName: string): WireframeField | WireframeParseFailure {
+  if (!isRecord(value)) return fail(`${screenName} 카드 ${cardIndex + 1} 필드 ${fieldIndex + 1}이 객체가 아닙니다.`)
+  if (extraKeys(value, FIELD_KEYS)) return fail(`${screenName} 카드 ${cardIndex + 1} 필드 ${fieldIndex + 1}에 허용되지 않은 필드가 있습니다.`)
+  if (typeof value.type !== 'string' || !WIREFRAME_FIELD_TYPES.includes(value.type as WireframeFieldType)) {
+    return fail(`${screenName} 카드 ${cardIndex + 1} 필드 ${fieldIndex + 1}의 부품 종류가 허용 목록에 없습니다.`)
+  }
+  const type = value.type as WireframeFieldType
+  const label = readLabel(value.label, `${screenName} 카드 ${cardIndex + 1} 필드 ${fieldIndex + 1} 라벨`, WIREFRAME_TITLE_MAX)
+  if (isFailure(label)) return label
+  const field: WireframeField = { type, label }
+  if (value.n != null) {
+    const number = readInt(value.n, `${screenName} 카드 ${cardIndex + 1} 필드 ${fieldIndex + 1} 번호`, 1, 20)
+    if (isFailure(number)) return number
+    field.n = number
+  }
+  if (type === 'select' || type === 'checkbox') {
+    const source = type === 'checkbox' && value.items == null ? [label] : value.items
+    const items = readStringList(source, `${screenName} 카드 ${cardIndex + 1} 필드 ${fieldIndex + 1} 항목`, 8, WIREFRAME_LABEL_MAX, true)
+    if (isFailure(items)) return items
+    field.items = items
+  } else if (value.items != null) {
+    return fail(`${screenName} 카드 ${cardIndex + 1} 필드 ${fieldIndex + 1}의 항목은 선택 상자·체크박스에만 쓸 수 있습니다.`)
+  }
+  return field
+}
+
 function readCard(value: unknown, index: number, screenName: string, grid: WireframeGrid): WireframeCard | WireframeParseFailure {
   if (!isRecord(value)) return fail(`${screenName} 카드 ${index + 1}이 객체가 아닙니다.`)
   if (extraKeys(value, CARD_KEYS)) return fail(`${screenName} 카드 ${index + 1}에 허용되지 않은 필드가 있습니다.`)
@@ -285,6 +322,22 @@ function readCard(value: unknown, index: number, screenName: string, grid: Wiref
     return fail(`${screenName} 카드 ${index + 1}의 항목은 진행 막대·선택 상자·체크박스·조회조건에만 쓸 수 있습니다.`)
   }
 
+  if (type === 'form' || type === 'panel') {
+    if (!Array.isArray(value.fields) || value.fields.length === 0) {
+      return fail(`${screenName} 카드 ${index + 1}의 폼 필드 배열이 없습니다.`)
+    }
+    if (value.fields.length > 12) return fail(`${screenName} 카드 ${index + 1}의 폼 필드는 최대 12개까지입니다.`)
+    const fields: WireframeField[] = []
+    for (let i = 0; i < value.fields.length; i++) {
+      const field = readField(value.fields[i], index, i, screenName)
+      if (isFailure(field)) return field
+      fields.push(field)
+    }
+    card.fields = fields
+  } else if (value.fields != null) {
+    return fail(`${screenName} 카드 ${index + 1}의 fields 는 폼 패널에만 쓸 수 있습니다.`)
+  }
+
   return card
 }
 
@@ -323,7 +376,7 @@ function readScreen(value: unknown, screenName: string): WireframeScreen | Wiref
       }
     }
   }
-  const numbers = cards.map((card) => card.n).filter((n): n is number => n != null)
+  const numbers = numberedWireframeCards({ title, grid, cards }).map((item) => item.n)
   if (new Set(numbers).size !== numbers.length) {
     return fail(`${screenName} 카드 번호가 중복되었습니다.`)
   }
@@ -364,10 +417,14 @@ export function parseWireframeJson(raw: unknown): WireframeParseResult {
 }
 
 export function numberedWireframeCards(screen: WireframeScreen): Array<{ n: number; title: string }> {
-  return screen.cards
-    .filter((card): card is WireframeCard & { n: number } => card.n != null)
-    .sort((a, b) => a.n - b.n)
-    .map((card) => ({ n: card.n, title: card.title }))
+  const out: Array<{ n: number; title: string }> = []
+  for (const card of screen.cards) {
+    if (card.n != null) out.push({ n: card.n, title: card.title })
+    for (const field of card.fields ?? []) {
+      if (field.n != null) out.push({ n: field.n, title: field.label })
+    }
+  }
+  return out.sort((a, b) => a.n - b.n)
 }
 
 export function wireframeDescriptionMarkers(document: WireframeDocument): Array<{ n: number; x: number; y: number; name: string }> {
