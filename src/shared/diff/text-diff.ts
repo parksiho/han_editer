@@ -1,4 +1,8 @@
 import type { PatchOp, PatchPreview } from '../types'
+import { isGuideText } from '../hwpx/guides'
+
+/** Dice similarity below this uses whole-before delete + whole-after insert. */
+export const DIFF_BLOCK_SIMILARITY_THRESHOLD = 0.5
 
 export type DiffPartType = 'equal' | 'delete' | 'insert'
 
@@ -24,8 +28,42 @@ function tokenize(text: string): string[] {
   return [...text]
 }
 
+function lcsLength(a: string[], b: string[]): number {
+  if (a.length === 0 || b.length === 0) return 0
+  return lcsTable(a, b)[a.length][b.length]
+}
+
+export function textSimilarity(before: string, after: string): number {
+  if (before === after) return 1
+  const a = tokenize(before)
+  const b = tokenize(after)
+  if (a.length === 0 && b.length === 0) return 1
+  if (a.length === 0 || b.length === 0) return 0
+  return (2 * lcsLength(a, b)) / (a.length + b.length)
+}
+
+export function isGuideReplacement(before: string, after: string): boolean {
+  if (!before || before === after) return false
+  if (isGuideText(before)) return true
+  return before.split('\n').some((line) => isGuideText(line))
+}
+
+export function shouldUseBlockDiff(before: string, after: string): boolean {
+  if (before === after) return false
+  if (isGuideReplacement(before, after)) return true
+  return textSimilarity(before, after) < DIFF_BLOCK_SIMILARITY_THRESHOLD
+}
+
+function blockDiff(before: string, after: string): TextDiffPart[] {
+  const parts: TextDiffPart[] = []
+  if (before) parts.push({ type: 'delete', text: before })
+  if (after) parts.push({ type: 'insert', text: after })
+  return parts
+}
+
 export function diffText(before: string, after: string): TextDiffPart[] {
   if (before === after) return before ? [{ type: 'equal', text: before }] : []
+  if (shouldUseBlockDiff(before, after)) return blockDiff(before, after)
   const a = tokenize(before)
   const b = tokenize(after)
   const table = lcsTable(a, b)
