@@ -1009,7 +1009,8 @@ export default function App() {
           imageDataBase64: rendered.base64,
           mimeType: 'image/png',
           widthMm: rendered.widthMm,
-          heightMm: rendered.heightMm
+          heightMm: rendered.heightMm,
+          numberedCapture: true
         }
       ])
       indexRef.current = res.index

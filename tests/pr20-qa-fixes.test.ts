@@ -47,7 +47,7 @@ function layoutCell(history: PatchHistory) {
   return cell
 }
 
-function imageOp(history: PatchHistory, png: Buffer) {
+function imageOp(history: PatchHistory, png: Buffer, opts?: { numberedCapture?: boolean; caption?: string }) {
   const cell = history.index().cells.find((item) => item.rowAddr === 1 && item.colAddr === 1 && item.text.includes('기존화면') || item.rowAddr === 1 && item.colAddr === 1 && item.text.includes('화면 설명'))
   if (!cell) throw new Error('missing layout cell id')
   return {
@@ -56,8 +56,14 @@ function imageOp(history: PatchHistory, png: Buffer) {
     imageDataBase64: png.toString('base64'),
     mimeType: 'image/png',
     widthMm: 40,
-    heightMm: 24
+    heightMm: 24,
+    numberedCapture: opts?.numberedCapture,
+    caption: opts?.caption
   }
+}
+
+function numberedOp(history: PatchHistory, png: Buffer) {
+  return imageOp(history, png, { numberedCapture: true })
 }
 
 function pictureCount(history: PatchHistory): number {
@@ -81,13 +87,14 @@ describe('PR20 QA fixes', () => {
     const first = createSolidPng(32, 20, [10, 20, 30, 255])
     const second = createSolidPng(32, 20, [200, 10, 10, 255])
 
-    await history.applyTurn([imageOp(history, first)])
+    await history.applyTurn([numberedOp(history, first)])
     const afterFirstNames = history.current.listNames()
     const afterFirstSection = history.current.getText('Contents/section0.xml')
     expect(pictureCount(history)).toBe(1)
     expect(addedBinData(history, beforeNames)).toHaveLength(1)
+    expect(history.current.getText('Contents/section0.xml')).toContain('hanEditerCapture="numbered"')
 
-    await history.applyTurn([imageOp(history, second)])
+    await history.applyTurn([numberedOp(history, second)])
     expect(pictureCount(history)).toBe(1)
     expect(addedBinData(history, beforeNames)).toHaveLength(1)
     expect(manifestImageIds(history).filter((id) => !beforeManifest.includes(id))).toHaveLength(1)
@@ -108,7 +115,7 @@ describe('PR20 QA fixes', () => {
   it('keeps BinData that another picture still references', async () => {
     const history = await loadFixture()
     const beforeNames = history.current.listNames()
-    await history.applyTurn([imageOp(history, createSolidPng(24, 16))])
+    await history.applyTurn([numberedOp(history, createSolidPng(24, 16))])
     const sharedName = addedBinData(history, beforeNames)[0]!
     const sharedId = sharedName.replace(/^BinData\//, '').replace(/\.[^.]+$/, '')
     const xml = history.current.getText('Contents/section0.xml')
@@ -116,7 +123,7 @@ describe('PR20 QA fixes', () => {
       'Contents/section0.xml',
       xml.replace('</hs:sec>', `<hp:p id="4999" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="0"><hp:pic id="9001" instid="9001"><hc:img xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" binaryItemIDRef="${sharedId}"/></hp:pic><hp:t/></hp:run></hp:p></hs:sec>`)
     )
-    await history.applyTurn([imageOp(history, createSolidPng(24, 16, [1, 2, 3, 255]))])
+    await history.applyTurn([numberedOp(history, createSolidPng(24, 16, [1, 2, 3, 255]))])
     expect(history.current.get(sharedName)).toBeTruthy()
     expect(history.current.getText('Contents/content.hpf')).toContain(`id="${sharedId}"`)
     expect(pictureCount(history)).toBe(1)
@@ -137,6 +144,64 @@ describe('PR20 QA fixes', () => {
     expect(captureVisionGuide(false, false)).toBeNull()
     expect(captureVisionGuide(false, true)).toContain('비전 기능이 없는 모델입니다')
     expect(captureVisionGuide(true, true)).toContain('비전 모델이 제안한 번호입니다')
+  })
+
+  it('keeps the numbered capture when a normal image is inserted afterwards', async () => {
+    const history = await loadFixture()
+    const numbered = createSolidPng(32, 20, [10, 20, 30, 255])
+    const original = createSolidPng(32, 20, [40, 50, 60, 255])
+    await history.applyTurn([numberedOp(history, numbered)])
+    await history.applyTurn([imageOp(history, original, { caption: 'original.png' })])
+    expect(pictureCount(history)).toBe(2)
+    const xml = history.current.getText('Contents/section0.xml')
+    expect(xml).toContain('hanEditerCapture="numbered"')
+    const paras = cellDirectParagraphs(layoutCell(history))
+    expect(paras.filter((para) => descendants(para, 'pic').length > 0)).toHaveLength(2)
+    expect(paras.map((para) => paragraphDirectText(para))).toContain('original.png')
+  })
+
+  it('keeps both normal images and does not concatenate captions', async () => {
+    const history = await loadFixture()
+    await history.applyTurn([imageOp(history, createSolidPng(24, 16, [1, 1, 1, 255]), { caption: 'a.png' })])
+    await history.applyTurn([imageOp(history, createSolidPng(24, 16, [2, 2, 2, 255]), { caption: 'b.png' })])
+    expect(pictureCount(history)).toBe(2)
+    const texts = cellDirectParagraphs(layoutCell(history)).map((para) => paragraphDirectText(para))
+    expect(texts).toContain('a.png')
+    expect(texts).toContain('b.png')
+    expect(texts.some((text) => text.includes('a.pngb.png'))).toBe(false)
+  })
+
+  it('still replaces a previous numbered capture on reinsert', async () => {
+    const history = await loadFixture()
+    const beforeNames = history.current.listNames()
+    await history.applyTurn([numberedOp(history, createSolidPng(20, 12, [9, 9, 9, 255]))])
+    await history.applyTurn([numberedOp(history, createSolidPng(20, 12, [8, 8, 8, 255]))])
+    expect(pictureCount(history)).toBe(1)
+    expect(addedBinData(history, beforeNames)).toHaveLength(1)
+    expect(history.current.getText('Contents/section0.xml').match(/hanEditerCapture="numbered"/g)).toHaveLength(1)
+  })
+
+  it('keeps BinData referenced from header.xml or a masterpage after numbered replacement', async () => {
+    const history = await loadFixture()
+    const beforeNames = history.current.listNames()
+    await history.applyTurn([numberedOp(history, createSolidPng(24, 16))])
+    const sharedName = addedBinData(history, beforeNames)[0]!
+    const sharedId = sharedName.replace(/^BinData\//, '').replace(/\.[^.]+$/, '')
+    const header = history.current.getText('Contents/header.xml')
+    history.current.setData(
+      'Contents/header.xml',
+      header.replace('</hh:head>', `<hc:img xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" binaryItemIDRef="${sharedId}"/></hh:head>`)
+    )
+    history.current.setData(
+      'Contents/masterpage0.xml',
+      `<?xml version="1.0" encoding="UTF-8"?><hm:masterPage xmlns:hm="http://www.hancom.co.kr/hwpml/2011/master-page" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core"><hc:img binaryItemIDRef="${sharedId}"/></hm:masterPage>`
+    )
+    await history.applyTurn([numberedOp(history, createSolidPng(24, 16, [4, 5, 6, 255]))])
+    expect(history.current.get(sharedName)).toBeTruthy()
+    expect(history.current.getText('Contents/content.hpf')).toContain(`id="${sharedId}"`)
+    expect(history.current.getText('Contents/header.xml')).toContain(`binaryItemIDRef="${sharedId}"`)
+    expect(history.current.getText('Contents/masterpage0.xml')).toContain(`binaryItemIDRef="${sharedId}"`)
+    expect(pictureCount(history)).toBe(1)
   })
 
   it('keeps aspect ratio when a tiny image is scaled up to the minimum display size', () => {
