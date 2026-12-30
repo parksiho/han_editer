@@ -56,6 +56,7 @@ export interface InsertImageOp {
   heightMm?: number
   caption?: string
   numberedCapture?: boolean
+  wireframe?: 'existing' | 'changed'
 }
 
 export interface AppendTableRowOp {
