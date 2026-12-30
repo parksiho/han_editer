@@ -1,7 +1,8 @@
 import { useMemo, useRef, useState } from 'react'
 import type { CaptureMarker } from '../../shared/capture/marker-schema'
-import { clampRatio, nextMarkerNumber, renumberMarkers } from '../../shared/capture/marker-schema'
+import { nextMarkerNumber, renumberMarkers } from '../../shared/capture/marker-schema'
 import { matchMarkersToDescription } from '../../shared/capture/description-check'
+import { clientPointToImageRatio } from '../../shared/capture/preview-coords'
 
 export interface CaptureNumberingSession {
   sourceLabel: string
@@ -35,12 +36,7 @@ export function CaptureNumberingModal({ session, busy, onChange, onCancel, onCon
   function pointToRatio(event: React.PointerEvent | React.MouseEvent): { x: number; y: number } | null {
     const image = imageRef.current
     if (!image) return null
-    const rect = image.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) return null
-    return {
-      x: clampRatio((event.clientX - rect.left) / rect.width),
-      y: clampRatio((event.clientY - rect.top) / rect.height)
-    }
+    return clientPointToImageRatio(event.clientX, event.clientY, image.getBoundingClientRect())
   }
 
   function addMarker(event: React.MouseEvent) {
@@ -78,7 +74,8 @@ export function CaptureNumberingModal({ session, busy, onChange, onCancel, onCon
             : '비전 기능이 없는 모델입니다. 미리보기를 눌러 마커를 직접 찍으십시오.'}
         </p>
         {session.notice && <p className="muted">{session.notice}</p>}
-        <div className="capture-preview" onClick={addMarker}>
+        <div className="capture-preview">
+          <div className="capture-preview-stage" onClick={addMarker}>
           <img
             ref={imageRef}
             src={`data:image/png;base64,${session.previewBase64}`}
@@ -113,6 +110,7 @@ export function CaptureNumberingModal({ session, busy, onChange, onCancel, onCon
               {marker.n}
             </button>
           ))}
+          </div>
         </div>
         <div className="capture-marker-list">
           {session.markers.map((marker) => (
