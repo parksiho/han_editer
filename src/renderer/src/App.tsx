@@ -12,6 +12,7 @@ import {
   NO_DOCUMENT_CHANGES_NOTICE,
   TRUNCATED_OVERWRITE_NOTICE
 } from '../../shared/ai/proposal-filter'
+import { dirtyAfterDocumentSavedEvent, shouldClearRendererDirtyAfterSave } from '../../shared/hwpx/save-state'
 import { isAllowedOllamaBaseUrl } from '../../shared/ai/ollama-url'
 import { normalizeOllamaInputLimit, OLLAMA_INPUT_LIMIT_OPTIONS } from '../../shared/ai/settings'
 import { isAllowedHttpBaseUrl } from '../../shared/ai/http-url'
@@ -216,7 +217,9 @@ export default function App() {
   }, [dirty])
 
   useEffect(() => {
-    const stopSaved = window.hanEditor.onDocumentSaved(() => setDirty(false))
+    const stopSaved = window.hanEditor.onDocumentSaved((payload) => {
+      setDirty(dirtyAfterDocumentSavedEvent(Boolean(payload?.dirty)))
+    })
     const stopMenu = window.hanEditor.onMenuCommand((command) => {
       if (command === 'open') void openDocRef.current()
       if (command === 'save') void saveDocRef.current()
@@ -413,36 +416,51 @@ export default function App() {
     }
   }
 
-  function applySavedDocument(result: { path: string; fileName: string } | null, message: string) {
+  function applySavedDocument(
+    result: { path: string; fileName: string; dirty?: boolean } | null,
+    message: string,
+    startedRevision: number
+  ) {
     if (!result) return
     setDoc((prev) => (prev ? { ...prev, path: result.path, fileName: result.fileName, kind: 'hwpx' } : prev))
-    setDirty(false)
+    if (
+      shouldClearRendererDirtyAfterSave({
+        startedRevision,
+        currentRevision: docRevisionRef.current,
+        mainDirty: result.dirty
+      })
+    ) {
+      setDirty(false)
+    }
     setErrorBanner('')
     setStatus(`${message}: ${result.fileName}`)
   }
 
   async function saveDoc() {
+    const startedRevision = docRevisionRef.current
     try {
-      const saved = (await window.hanEditor.saveDocument()) as { path: string; fileName: string }
-      applySavedDocument(saved, '저장했습니다')
+      const saved = (await window.hanEditor.saveDocument()) as { path: string; fileName: string; dirty?: boolean }
+      applySavedDocument(saved, '저장했습니다', startedRevision)
     } catch (error) {
       showError(error, '저장하지 못했습니다.')
     }
   }
 
   async function saveDocAs() {
+    const startedRevision = docRevisionRef.current
     try {
-      const saved = (await window.hanEditor.saveDocumentAs()) as { path: string; fileName: string } | null
-      applySavedDocument(saved, '다른 이름으로 저장했습니다')
+      const saved = (await window.hanEditor.saveDocumentAs()) as { path: string; fileName: string; dirty?: boolean } | null
+      applySavedDocument(saved, '다른 이름으로 저장했습니다', startedRevision)
     } catch (error) {
       showError(error, '다른 이름으로 저장하지 못했습니다.')
     }
   }
 
   async function saveDocNewVersion() {
+    const startedRevision = docRevisionRef.current
     try {
-      const saved = (await window.hanEditor.saveDocumentNewVersion()) as { path: string; fileName: string }
-      applySavedDocument(saved, '새 판을 저장했습니다')
+      const saved = (await window.hanEditor.saveDocumentNewVersion()) as { path: string; fileName: string; dirty?: boolean }
+      applySavedDocument(saved, '새 판을 저장했습니다', startedRevision)
     } catch (error) {
       showError(error, '새 판을 저장하지 못했습니다.')
     }

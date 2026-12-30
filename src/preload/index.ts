@@ -69,8 +69,8 @@ const api = {
       ipcRenderer.removeListener('menu:command', listener)
     }
   },
-  onDocumentSaved: (handler: () => void) => {
-    const listener = () => handler()
+  onDocumentSaved: (handler: (payload: { dirty: boolean }) => void) => {
+    const listener = (_event: unknown, payload?: { dirty?: boolean }) => handler({ dirty: Boolean(payload?.dirty) })
     ipcRenderer.on('document:saved', listener)
     return () => {
       ipcRenderer.removeListener('document:saved', listener)

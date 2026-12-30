@@ -17,10 +17,15 @@ export class PatchHistory {
   private redoStack: PatchTransaction[] = []
   current: HwpxPackage
   private originalBytes: Buffer
+  private revisionValue = 0
 
   constructor(pkg: HwpxPackage, originalBytes: Buffer) {
     this.current = pkg
     this.originalBytes = originalBytes
+  }
+
+  get revision(): number {
+    return this.revisionValue
   }
 
   get undoCount(): number {
@@ -40,6 +45,7 @@ export class PatchHistory {
   }
 
   async applyTurn(ops: PatchOp[]): Promise<PatchTransaction> {
+    this.revisionValue += 1
     const beforeBytes = await saveHwpxPackage(this.current)
     const working = this.current.clone()
     try {
@@ -66,6 +72,7 @@ export class PatchHistory {
   async undo(): Promise<PatchTransaction | null> {
     const tx = this.undoStack.pop()
     if (!tx) return null
+    this.revisionValue += 1
     this.current = await restorePackage(tx.beforeBytes)
     this.redoStack.push(tx)
     return tx
@@ -74,6 +81,7 @@ export class PatchHistory {
   async redo(): Promise<PatchTransaction | null> {
     const tx = this.redoStack.pop()
     if (!tx) return null
+    this.revisionValue += 1
     this.current = await restorePackage(tx.afterBytes)
     this.undoStack.push(tx)
     return tx
