@@ -361,6 +361,9 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
 export const HWP_VIEW_ONLY_NOTICE =
   '.hwp 바이너리 문서는 보기와 AI 상담만 지원합니다. 레이아웃을 보존한 직접 저장은 .hwpx에서만 가능합니다.'
 
+export const HWP_SAVE_DISABLED_NOTICE =
+  '.hwp 문서는 보기 전용이라 .hwpx로 저장할 수 없습니다. 다른 이름으로 저장과 새 판 저장을 사용할 수 없습니다.'
+
 export const SCREEN_PERMISSION_GUIDE =
   '시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 앱 권한을 허용한 뒤 앱을 재시작해 주세요.'
 

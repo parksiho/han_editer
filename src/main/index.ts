@@ -1,8 +1,8 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, safeStorage, shell, systemPreferences } from 'electron'
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, safeStorage, shell, systemPreferences, type MenuItemConstructorOptions } from 'electron'
 import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
-import { basename, extname, join } from 'node:path'
+import { basename, dirname, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_AI_SETTINGS, HWP_VIEW_ONLY_NOTICE, SCREEN_PERMISSION_GUIDE, type AiSettings, type CapturePermissionStatus, type PatchOp } from '../shared/types'
+import { DEFAULT_AI_SETTINGS, HWP_SAVE_DISABLED_NOTICE, HWP_VIEW_ONLY_NOTICE, SCREEN_PERMISSION_GUIDE, type AiSettings, type CapturePermissionStatus, type PatchOp } from '../shared/types'
 import { ChatGptCredentialStore, type SecretBox, type TextFileStore } from '../shared/ai/chatgpt-store'
 import { ChatGptSession } from '../shared/ai/chatgpt-session'
 import { CHATGPT_USAGE_SETTINGS_URL } from '../shared/ai/chatgpt-constants'
@@ -14,7 +14,8 @@ import { redactOpenRouterUnknown } from '../shared/ai/openrouter-redact'
 import { loadHwpxPackage, saveHwpxPackage } from '../shared/hwpx/package'
 import { indexHwpxPackage } from '../shared/hwpx/indexer'
 import { PatchHistory } from '../shared/hwpx/transaction'
-import { atomicWriteFile, ensureBackup, friendlySaveError, readFileBuffer } from '../shared/hwpx/file-safety'
+import { atomicWriteFile, ensureBackup, exclusiveCreateFile, friendlySaveError, isFileExistError, readFileBuffer } from '../shared/hwpx/file-safety'
+import { canSaveHwpxDocument, documentWindowTitle, ensureHwpxSavePath, nextAvailableVersionPath } from '../shared/hwpx/save-as'
 import { ProjectHub } from '../shared/refs/project-hub'
 import { extractTextFromFile } from '../shared/refs/extract-text'
 import { REFERENCE_FILE_DIALOG_FILTERS } from '../shared/refs/allowed-formats'
@@ -270,6 +271,7 @@ function createWindow(): void {
     mainWindow = null
   })
 
+  refreshWindowTitle()
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (!isAllowedAppNavigation(url)) event.preventDefault()
@@ -288,8 +290,10 @@ function isAllowedAppNavigation(url: string): boolean {
   return Boolean(devUrl && url.startsWith(devUrl))
 }
 
-async function confirmClose(): Promise<void> {
-  if (!mainWindow) return
+type UnsavedDecision = 'save' | 'discard' | 'cancel'
+
+async function askUnsavedChanges(detail: string): Promise<UnsavedDecision> {
+  if (!mainWindow) return 'cancel'
   const result = await dialog.showMessageBox(mainWindow, {
     type: 'question',
     buttons: ['저장', '저장 안 함', '취소'],
@@ -297,24 +301,46 @@ async function confirmClose(): Promise<void> {
     cancelId: 2,
     title: '저장하지 않은 변경 사항',
     message: '저장하지 않은 변경 사항이 있습니다.',
-    detail: '문서를 저장한 뒤 닫을까요?'
+    detail
   })
-  if (result.response === 2) return
-  if (result.response === 0) {
-    try {
-      await saveCurrentDocument()
-    } catch (error) {
+  if (result.response === 0) return 'save'
+  if (result.response === 1) return 'discard'
+  return 'cancel'
+}
+
+async function saveCurrentDocumentOrShowError(): Promise<boolean> {
+  try {
+    await saveCurrentDocument()
+    notifyRendererSaved()
+    return true
+  } catch (error) {
+    if (mainWindow) {
       await dialog.showMessageBox(mainWindow, {
         type: 'error',
         message: '저장하지 못했습니다.',
         detail: error instanceof Error ? error.message : String(error)
       })
-      return
     }
+    return false
   }
+}
+
+async function confirmClose(): Promise<void> {
+  if (!mainWindow) return
+  const decision = await askUnsavedChanges('문서를 저장한 뒤 닫을까요?')
+  if (decision === 'cancel') return
+  if (decision === 'save' && !(await saveCurrentDocumentOrShowError())) return
   documentDirty = false
   allowClose = true
   mainWindow.close()
+}
+
+async function allowOpenAnotherDocument(): Promise<boolean> {
+  if (!documentDirty) return true
+  const decision = await askUnsavedChanges('문서를 저장한 뒤 다른 문서를 열까요?')
+  if (decision === 'cancel') return false
+  if (decision === 'save') return saveCurrentDocumentOrShowError()
+  return true
 }
 
 function capturePermission(): CapturePermissionStatus {
@@ -332,6 +358,7 @@ function capturePermission(): CapturePermissionStatus {
 
 app.whenReady().then(() => {
   createWindow()
+  installAppMenu()
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
@@ -350,11 +377,13 @@ function abortActiveAiRequests(): void {
 }
 
 ipcMain.handle('dialog:openDocument', async () => {
-  const result = await dialog.showOpenDialog({
+  if (!(await allowOpenAnotherDocument())) return null
+  const openOptions = {
     title: 'HWP/HWPX 문서 열기',
     filters: [{ name: '한글 문서', extensions: ['hwpx', 'hwp'] }],
-    properties: ['openFile']
-  })
+    properties: ['openFile'] as Array<'openFile'>
+  }
+  const result = mainWindow ? await dialog.showOpenDialog(mainWindow, openOptions) : await dialog.showOpenDialog(openOptions)
   if (result.canceled || !result.filePaths[0]) return null
   dialogSelectedPaths.add(result.filePaths[0])
   return openDocument(result.filePaths[0])
@@ -370,6 +399,7 @@ async function openDocument(filePath: string) {
   if (currentKind === 'hwpx') {
     const pkg = await loadHwpxPackage(bytes)
     history = new PatchHistory(pkg, bytes)
+    refreshDocumentChrome()
     return {
       path: filePath,
       kind: 'hwpx' as const,
@@ -379,32 +409,140 @@ async function openDocument(filePath: string) {
     }
   }
   history = null
+  refreshDocumentChrome()
   return {
     path: filePath,
     kind: 'hwp' as const,
     fileName: basename(filePath),
     bytesBase64: bytes.toString('base64'),
     index: null,
-    hwpNotice: HWP_VIEW_ONLY_NOTICE
+    hwpNotice: `${HWP_VIEW_ONLY_NOTICE} ${HWP_SAVE_DISABLED_NOTICE}`
   }
 }
 
-async function saveCurrentDocument() {
-  if (!currentPath || currentKind !== 'hwpx' || !history) {
-    throw new Error('.hwpx 문서만 저장할 수 있습니다.')
+function requireHwpxHistory(): PatchHistory {
+  if (!currentPath || !canSaveHwpxDocument(currentKind) || !history) {
+    throw new Error(currentKind === 'hwp' ? HWP_SAVE_DISABLED_NOTICE : '.hwpx 문서만 저장할 수 있습니다.')
   }
+  return history
+}
+
+function refreshWindowTitle(): void {
+  mainWindow?.setTitle(documentWindowTitle(currentPath ? basename(currentPath) : null))
+}
+
+function refreshDocumentChrome(): void {
+  refreshWindowTitle()
+  installAppMenu()
+}
+
+function notifyRendererSaved(): void {
+  mainWindow?.webContents.send('document:saved')
+}
+
+function sendMenuCommand(command: 'open' | 'save' | 'saveAs' | 'saveVersion'): void {
+  mainWindow?.webContents.send('menu:command', command)
+}
+
+function installAppMenu(): void {
+  const canSave = canSaveHwpxDocument(currentKind) && Boolean(history)
+  const template: MenuItemConstructorOptions[] = [
+    ...(process.platform === 'darwin' ? [{ role: 'appMenu' as const }] : []),
+    {
+      label: '파일',
+      submenu: [
+        { label: '문서 열기', accelerator: 'CmdOrCtrl+O', click: () => sendMenuCommand('open') },
+        { label: '저장', accelerator: 'CmdOrCtrl+S', enabled: canSave, click: () => sendMenuCommand('save') },
+        { label: '다른 이름으로 저장', accelerator: 'CmdOrCtrl+Shift+S', enabled: canSave, click: () => sendMenuCommand('saveAs') },
+        { label: '새 판 저장', enabled: canSave, click: () => sendMenuCommand('saveVersion') },
+        { type: 'separator' },
+        process.platform === 'darwin' ? { role: 'close', label: '닫기' } : { role: 'quit', label: '종료' }
+      ]
+    },
+    {
+      label: '편집',
+      submenu: [
+        { role: 'undo', label: '실행 취소' },
+        { role: 'redo', label: '다시 실행' },
+        { type: 'separator' },
+        { role: 'cut', label: '잘라내기' },
+        { role: 'copy', label: '복사' },
+        { role: 'paste', label: '붙여넣기' },
+        { role: 'selectAll', label: '모두 선택' }
+      ]
+    }
+  ]
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+}
+
+function adoptSavedHwpxPath(filePath: string): void {
+  currentPath = filePath
+  currentKind = 'hwpx'
+  documentDirty = false
+  dialogSelectedPaths.add(filePath)
+  refreshDocumentChrome()
+}
+
+async function saveCurrentDocument() {
+  const currentHistory = requireHwpxHistory()
   try {
-    ensureBackup(currentPath, backedUp)
-    const bytes = await saveHwpxPackage(history.current)
-    atomicWriteFile(currentPath, bytes)
+    ensureBackup(currentPath!, backedUp)
+    const bytes = await saveHwpxPackage(currentHistory.current)
+    atomicWriteFile(currentPath!, bytes)
     documentDirty = false
-    return { path: currentPath, undoCount: history.undoCount, redoCount: history.redoCount }
+    return { path: currentPath!, fileName: basename(currentPath!), undoCount: currentHistory.undoCount, redoCount: currentHistory.redoCount }
+  } catch (error) {
+    throw friendlySaveError(error)
+  }
+}
+
+async function saveDocumentAs() {
+  const currentHistory = requireHwpxHistory()
+  const saveOptions = {
+    title: '다른 이름으로 저장',
+    defaultPath: currentPath ? join(dirname(currentPath), basename(currentPath)) : 'document.hwpx',
+    filters: [{ name: 'HWPX 문서', extensions: ['hwpx'] }]
+  }
+  const result = mainWindow ? await dialog.showSaveDialog(mainWindow, saveOptions) : await dialog.showSaveDialog(saveOptions)
+  if (result.canceled || !result.filePath) return null
+  const targetPath = ensureHwpxSavePath(result.filePath)
+  dialogSelectedPaths.add(targetPath)
+  try {
+    if (existsSync(targetPath) && targetPath !== currentPath) ensureBackup(targetPath, backedUp)
+    const bytes = await saveHwpxPackage(currentHistory.current)
+    atomicWriteFile(targetPath, bytes)
+    adoptSavedHwpxPath(targetPath)
+    return { path: targetPath, fileName: basename(targetPath), undoCount: currentHistory.undoCount, redoCount: currentHistory.redoCount }
+  } catch (error) {
+    throw friendlySaveError(error)
+  }
+}
+
+async function saveDocumentNewVersion() {
+  const currentHistory = requireHwpxHistory()
+  const originalPath = currentPath!
+  try {
+    const bytes = await saveHwpxPackage(currentHistory.current)
+    let candidate = nextAvailableVersionPath(originalPath, existsSync)
+    for (let attempt = 0; attempt < 10000; attempt += 1) {
+      try {
+        exclusiveCreateFile(candidate, bytes)
+        adoptSavedHwpxPath(candidate)
+        return { path: candidate, fileName: basename(candidate), undoCount: currentHistory.undoCount, redoCount: currentHistory.redoCount }
+      } catch (error) {
+        if (!isFileExistError(error)) throw error
+        candidate = nextAvailableVersionPath(candidate, existsSync)
+      }
+    }
+    throw new Error('새 판 파일을 만들지 못했습니다.')
   } catch (error) {
     throw friendlySaveError(error)
   }
 }
 
 ipcMain.handle('document:save', async () => saveCurrentDocument())
+ipcMain.handle('document:saveAs', async () => saveDocumentAs())
+ipcMain.handle('document:saveVersion', async () => saveDocumentNewVersion())
 ipcMain.handle('document:setDirty', async (_e, dirty: boolean) => {
   documentDirty = Boolean(dirty)
   return documentDirty

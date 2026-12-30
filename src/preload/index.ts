@@ -4,6 +4,8 @@ import type { AiSettings, ChatGptPublicStatus, HwpxStructuredExtract, OpenRouter
 const api = {
   openDocument: () => ipcRenderer.invoke('dialog:openDocument'),
   saveDocument: () => ipcRenderer.invoke('document:save'),
+  saveDocumentAs: () => ipcRenderer.invoke('document:saveAs'),
+  saveDocumentNewVersion: () => ipcRenderer.invoke('document:saveVersion'),
   setDirty: (dirty: boolean) => ipcRenderer.invoke('document:setDirty', dirty),
   applyOps: (ops: PatchOp[]) => ipcRenderer.invoke('document:applyOps', ops),
   previewOps: (ops: PatchOp[]) => ipcRenderer.invoke('document:previewOps', ops),
@@ -58,6 +60,20 @@ const api = {
     ipcRenderer.on('ai:chunk', listener)
     return () => {
       ipcRenderer.removeListener('ai:chunk', listener)
+    }
+  },
+  onMenuCommand: (handler: (command: 'open' | 'save' | 'saveAs' | 'saveVersion') => void) => {
+    const listener = (_event: unknown, command: 'open' | 'save' | 'saveAs' | 'saveVersion') => handler(command)
+    ipcRenderer.on('menu:command', listener)
+    return () => {
+      ipcRenderer.removeListener('menu:command', listener)
+    }
+  },
+  onDocumentSaved: (handler: () => void) => {
+    const listener = () => handler()
+    ipcRenderer.on('document:saved', listener)
+    return () => {
+      ipcRenderer.removeListener('document:saved', listener)
     }
   }
 }
