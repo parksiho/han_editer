@@ -143,15 +143,15 @@ describe('PR18 screen design card fill quality', () => {
     expect(target.text).toBe('<기존화면>\n<변경화면>')
     const newText = '- 목록 조회 화면임.\n- 상세 팝업을 추가함.'
     const preview = history.preview([{ type: 'fill_table_cell', nodeId: target.nodeId, newText }])
-    expect(preview[0]?.after).toBe('<기존화면>\n<변경화면>\n- 목록 조회 화면임.\n- 상세 팝업을 추가함.')
+    expect(preview[0]?.after).toBe('<기존화면>\n- 목록 조회 화면임.\n- 상세 팝업을 추가함.\n<변경화면>')
 
     await history.applyTurn([{ type: 'fill_table_cell', nodeId: target.nodeId, newText }])
     const cell = cellElement(history, 1, 1)
     expect(cellDirectParagraphs(cell).map((para) => paragraphDirectText(para))).toEqual([
       '<기존화면>',
-      '<변경화면>',
       '- 목록 조회 화면임.',
-      '- 상세 팝업을 추가함.'
+      '- 상세 팝업을 추가함.',
+      '<변경화면>'
     ])
     expect(cellByAddr(history, 1, 1, 1).borderFillIDRef).toBe(target.borderFillIDRef)
   })
@@ -241,5 +241,80 @@ describe('PR18 screen design card fill quality', () => {
     expect(cellByAddr(history, 1, 3, 1).text).toBe('')
     expect(history.current.getText('Contents/section0.xml')).not.toContain('※ 작성 방법')
     expect(cellByAddr(history, 1, 1, 1).text).toContain('<기존화면>')
+  })
+
+  it('splits glued markers and list items so preview matches applied paragraphs', async () => {
+    const { history } = await loadScreenCardFixture()
+    const layout = cellByAddr(history, 1, 1, 1)
+    const items = cellByAddr(history, 1, 2, 1)
+    const layoutText = '<기존화면>[확인 필요: 기존 화면 구성]<변경화면>- 사용자 ID 입력란- 비밀번호 입력란'
+    const itemText = '- 로그인 여부를 확인함- 비밀번호 규칙을 적용함'
+    const layoutPreview = history.preview([{ type: 'fill_table_cell', nodeId: layout.nodeId, newText: layoutText }])
+    const itemPreview = history.preview([{ type: 'fill_table_cell', nodeId: items.nodeId, newText: itemText }])
+    expect(layoutPreview[0]?.after).toBe('<기존화면>\n[확인 필요: 기존 화면 구성]\n<변경화면>\n- 사용자 ID 입력란\n- 비밀번호 입력란')
+    expect(itemPreview[0]?.after).toBe('- 로그인 여부를 확인함\n- 비밀번호 규칙을 적용함')
+
+    await history.applyTurn([
+      { type: 'fill_table_cell', nodeId: layout.nodeId, newText: layoutText },
+      { type: 'fill_table_cell', nodeId: items.nodeId, newText: itemText }
+    ])
+    expect(cellDirectParagraphs(cellElement(history, 1, 1)).map((para) => paragraphDirectText(para))).toEqual([
+      '<기존화면>',
+      '[확인 필요: 기존 화면 구성]',
+      '<변경화면>',
+      '- 사용자 ID 입력란',
+      '- 비밀번호 입력란'
+    ])
+    expect(cellDirectParagraphs(cellElement(history, 2, 1)).map((para) => paragraphDirectText(para))).toEqual([
+      '- 로그인 여부를 확인함',
+      '- 비밀번호 규칙을 적용함'
+    ])
+    expect(cellByAddr(history, 1, 1, 1).text).toBe(layoutPreview[0]?.after)
+    expect(cellByAddr(history, 1, 2, 1).text).toBe(itemPreview[0]?.after)
+  })
+
+  it('replaces red guide character style with black body style on filled paragraphs', async () => {
+    const { pkg, bytes } = await loadScreenCardFixture()
+    pkg.setData(
+      'Contents/header.xml',
+      pkg.getText('Contents/header.xml').replace(
+        '</hh:charProperties>',
+        '<hh:charPr id="8" height="1000" textColor="#FF0000" shadeColor="none"><hh:fontRef hangul="1" latin="1" hanja="1" japanese="1" other="1" symbol="1" user="1"/></hh:charPr></hh:charProperties>'
+      )
+    )
+    const doc = parseXml(pkg.getText('Contents/section0.xml'))
+    const table = descendants(doc, 'tbl').find((tbl) => attr(tbl, 'id') === '9101')
+    const cell = descendants(table!, 'tc').find((tc) => {
+      const addr = descendants(tc, 'cellAddr')[0]
+      return ancestor(tc, 'tbl') === table && addr && attr(addr, 'rowAddr') === '2' && attr(addr, 'colAddr') === '1'
+    })
+    descendants(cell!, 'run')[0].setAttribute('charPrIDRef', '8')
+    pkg.setData('Contents/section0.xml', serializeXml(doc))
+    const history = new PatchHistory(pkg, bytes)
+    const target = cellByAddr(history, 1, 2, 1)
+    await history.applyTurn([{ type: 'fill_table_cell', nodeId: target.nodeId, newText: '- 조회 조건을 입력함\n- 검색 결과를 표시함' }])
+    const paras = cellDirectParagraphs(cellElement(history, 2, 1))
+    expect(paras.map((para) => paragraphDirectText(para))).toEqual(['- 조회 조건을 입력함', '- 검색 결과를 표시함'])
+    expect(paras.every((para) => attr(descendants(para, 'run')[0], 'charPrIDRef') === '0')).toBe(true)
+  })
+
+  it('keeps vertical-table cell address and border when filling a long overflow-prone cell', async () => {
+    const { pkg, bytes } = await loadScreenCardFixture()
+    const history = new PatchHistory(pkg, bytes)
+    const target = cellByAddr(history, 1, 3, 1)
+    const before = { row: target.rowAddr, col: target.colAddr, span: `${target.rowSpan}x${target.colSpan}`, border: target.borderFillIDRef }
+    const longText = Array.from({ length: 24 }, (_, i) => `- 긴 점검 항목 ${i + 1} 사업장 상태를 확인함`).join('\n')
+    const preview = history.preview([{ type: 'fill_table_cell', nodeId: target.nodeId, newText: longText }])
+    expect(preview[0]?.after.split('\n')).toHaveLength(24)
+    await history.applyTurn([{ type: 'fill_table_cell', nodeId: target.nodeId, newText: longText }])
+    const after = cellByAddr(history, 1, 3, 1)
+    expect(after.rowAddr).toBe(before.row)
+    expect(after.colAddr).toBe(before.col)
+    expect(`${after.rowSpan}x${after.colSpan}`).toBe(before.span)
+    expect(after.borderFillIDRef).toBe(before.border)
+    const paras = cellDirectParagraphs(cellElement(history, 3, 1))
+    expect(paras).toHaveLength(24)
+    expect(paras.every((para) => descendants(para, 'linesegarray').length === 0)).toBe(true)
+    expect(after.text).toBe(preview[0]?.after)
   })
 })

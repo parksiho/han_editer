@@ -48,6 +48,7 @@ import {
   applyCharPrToParagraph,
   applyParaPrToParagraph,
   findBodyCharPrId,
+  isFillGuideCharPr,
   isGuideCell,
   isGuideParagraph,
   isGuideText,
@@ -1236,11 +1237,24 @@ function applyUpdateParagraph(batch: PatchBatch, target: ResolvedTarget, op: Ext
   return { nodeId: op.nodeId, kind: 'modified', before, after: paragraphDirectText(target.para) }
 }
 
-function cloneCellParagraph(source: XmlElement, doc: XmlDocument): XmlElement {
+function applyBodyStyleToFilledParagraph(batch: PatchBatch, para: XmlElement): void {
+  const styles = headerStyles(batch.pkg, batch)
+  const bodyId = findBodyCharPrId(styles)
+  if (!bodyId) return
+  for (const run of directRuns(para)) {
+    const style = styles.get(attr(run, 'charPrIDRef'))
+    if (!style || isFillGuideCharPr(style) || (style.textColor && style.textColor !== '#000000' && style.textColor !== 'NONE')) {
+      run.setAttribute('charPrIDRef', bodyId)
+    }
+  }
+}
+
+function cloneCellParagraph(batch: PatchBatch, source: XmlElement, doc: XmlDocument): XmlElement {
   const cloned = source.cloneNode(true)
   if (!isElement(cloned)) throw new PatchError('셀 문단 복제에 실패했습니다.')
   cloned.setAttribute('id', nextParaId(doc))
   stripLineseg(cloned)
+  applyBodyStyleToFilledParagraph(batch, cloned)
   return cloned
 }
 
@@ -1265,13 +1279,16 @@ function writeFilledCellParagraphs(
       (para) => isCellLayoutMarker(line) && paragraphDirectText(para).trim() === line.trim()
     )
     if (markerIndex >= 0) {
-      nextParas.push(unused.splice(markerIndex, 1)[0])
+      const marker = unused.splice(markerIndex, 1)[0]
+      stripLineseg(marker)
+      nextParas.push(marker)
       continue
     }
     const reuseIndex = unused.findIndex((para) => !isCellLayoutMarker(paragraphDirectText(para)))
-    const para = reuseIndex >= 0 ? unused.splice(reuseIndex, 1)[0] : cloneCellParagraph(template, doc)
+    const para = reuseIndex >= 0 ? unused.splice(reuseIndex, 1)[0] : cloneCellParagraph(batch, template, doc)
     writeDirectText(para, line)
     normalizeGuideStyles(batch, para, previousText)
+    applyBodyStyleToFilledParagraph(batch, para)
     nextParas.push(para)
   }
 

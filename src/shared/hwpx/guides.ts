@@ -54,6 +54,13 @@ export function isGuideCharPr(style: CharPrStyle | undefined): boolean {
   return style.italic || isGrayColor(style.textColor)
 }
 
+export function isFillGuideCharPr(style: CharPrStyle | undefined): boolean {
+  if (!style) return false
+  if (isGuideCharPr(style)) return true
+  const color = (style.textColor || '').toUpperCase()
+  return Boolean(color) && color !== '#000000' && color !== 'NONE'
+}
+
 export function isEmphasisCharPr(style: CharPrStyle | undefined): boolean {
   if (!style) return false
   if (style.bold || style.underline) return true
