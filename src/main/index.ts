@@ -15,8 +15,14 @@ import { loadHwpxPackage, saveHwpxPackage } from '../shared/hwpx/package'
 import { indexHwpxPackage } from '../shared/hwpx/indexer'
 import { PatchHistory } from '../shared/hwpx/transaction'
 import { atomicWriteFile, ensureBackup, exclusiveCreateFile, friendlySaveError, isFileExistError, readFileBuffer } from '../shared/hwpx/file-safety'
-import { canSaveHwpxDocument, documentWindowTitle, ensureHwpxSavePath, nextAvailableVersionPath } from '../shared/hwpx/save-as'
-import { shouldProceedAfterUnsavedPrompt, type UnsavedDecision } from '../shared/hwpx/unsaved-prompt'
+import { canSaveHwpxDocument, documentWindowTitle, nextAvailableVersionPath, resolveSaveAsTarget, shouldWriteSaveAsTarget } from '../shared/hwpx/save-as'
+import {
+  captureDocumentSaveToken,
+  dirtyAfterSaveAttempt,
+  unsavedSaveCountsAsSuccess,
+  type DocumentSaveToken
+} from '../shared/hwpx/save-state'
+import { shouldProceedAfterUnsavedPrompt, UnsavedPromptGate, type UnsavedDecision } from '../shared/hwpx/unsaved-prompt'
 import { ProjectHub } from '../shared/refs/project-hub'
 import { extractTextFromFile } from '../shared/refs/extract-text'
 import { REFERENCE_FILE_DIALOG_FILTERS } from '../shared/refs/allowed-formats'
@@ -41,7 +47,9 @@ const backedUp = new Set<string>()
 const dialogSelectedPaths = new Set<string>()
 let documentDirty = false
 let allowClose = false
+let documentHistoryId = 0
 let activeChat: AbortController | null = null
+const unsavedPromptGate = new UnsavedPromptGate()
 
 function userDataPath(...parts: string[]): string {
   return join(app.getPath('userData'), ...parts)
@@ -309,9 +317,9 @@ async function askUnsavedChanges(detail: string): Promise<UnsavedDecision> {
 
 async function saveCurrentDocumentOrShowError(): Promise<boolean> {
   try {
-    await saveCurrentDocument()
+    const saved = await saveCurrentDocument()
     notifyRendererSaved()
-    return true
+    return unsavedSaveCountsAsSuccess(true, saved.dirty)
   } catch (error) {
     if (mainWindow) {
       await dialog.showMessageBox(mainWindow, {
@@ -332,15 +340,25 @@ async function resolveUnsavedPrompt(detail: string): Promise<boolean> {
 }
 
 async function confirmClose(): Promise<void> {
-  if (!mainWindow) return
-  if (!(await resolveUnsavedPrompt('문서를 저장한 뒤 닫을까요?'))) return
-  documentDirty = false
-  allowClose = true
-  mainWindow.close()
+  if (!unsavedPromptGate.tryBegin()) return
+  try {
+    if (!mainWindow) return
+    if (!(await resolveUnsavedPrompt('문서를 저장한 뒤 닫을까요?'))) return
+    documentDirty = false
+    allowClose = true
+    mainWindow.close()
+  } finally {
+    unsavedPromptGate.end()
+  }
 }
 
 async function allowOpenAnotherDocument(): Promise<boolean> {
-  return resolveUnsavedPrompt('문서를 저장한 뒤 다른 문서를 열까요?')
+  if (!unsavedPromptGate.tryBegin()) return false
+  try {
+    return await resolveUnsavedPrompt('문서를 저장한 뒤 다른 문서를 열까요?')
+  } finally {
+    unsavedPromptGate.end()
+  }
 }
 
 function capturePermission(): CapturePermissionStatus {
@@ -394,6 +412,7 @@ async function openDocument(filePath: string) {
   const ext = extname(filePath).toLowerCase()
   currentPath = filePath
   currentKind = ext === '.hwp' ? 'hwp' : 'hwpx'
+  documentHistoryId += 1
   documentDirty = false
   allowClose = false
   if (currentKind === 'hwpx') {
@@ -436,8 +455,34 @@ function refreshDocumentChrome(): void {
   installAppMenu()
 }
 
+function currentSaveState(): { historyId: number; revision: number } | null {
+  if (!history) return null
+  return { historyId: documentHistoryId, revision: history.revision }
+}
+
+async function beginDocumentSave(): Promise<DocumentSaveToken> {
+  const currentHistory = requireHwpxHistory()
+  await currentHistory.waitForIdle()
+  return captureDocumentSaveToken(documentHistoryId, currentHistory.revision)
+}
+
+function finishDocumentSave(token: DocumentSaveToken): boolean {
+  documentDirty = dirtyAfterSaveAttempt({ saveToken: token, current: currentSaveState() })
+  return !documentDirty
+}
+
+function savedDocumentResult(filePath: string, currentHistory: PatchHistory) {
+  return {
+    path: filePath,
+    fileName: basename(filePath),
+    undoCount: currentHistory.undoCount,
+    redoCount: currentHistory.redoCount,
+    dirty: documentDirty
+  }
+}
+
 function notifyRendererSaved(): void {
-  mainWindow?.webContents.send('document:saved')
+  mainWindow?.webContents.send('document:saved', { dirty: documentDirty })
 }
 
 function sendMenuCommand(command: 'open' | 'save' | 'saveAs' | 'saveVersion'): void {
@@ -475,22 +520,37 @@ function installAppMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
-function adoptSavedHwpxPath(filePath: string): void {
+function adoptSavedHwpxPath(filePath: string, saveToken: DocumentSaveToken): void {
   currentPath = filePath
   currentKind = 'hwpx'
-  documentDirty = false
+  finishDocumentSave(saveToken)
   dialogSelectedPaths.add(filePath)
   refreshDocumentChrome()
 }
 
+async function confirmRewrittenSaveAsOverwrite(targetPath: string): Promise<boolean> {
+  const options = {
+    type: 'warning' as const,
+    buttons: ['덮어쓰기', '취소'],
+    defaultId: 1,
+    cancelId: 1,
+    title: '파일 덮어쓰기',
+    message: '같은 이름의 파일이 이미 있습니다.',
+    detail: `${basename(targetPath)} 파일을 덮어쓸까요?`
+  }
+  const result = mainWindow ? await dialog.showMessageBox(mainWindow, options) : await dialog.showMessageBox(options)
+  return result.response === 0
+}
+
 async function saveCurrentDocument() {
+  const saveToken = await beginDocumentSave()
   const currentHistory = requireHwpxHistory()
   try {
     ensureBackup(currentPath!, backedUp)
     const bytes = await saveHwpxPackage(currentHistory.current)
     atomicWriteFile(currentPath!, bytes)
-    documentDirty = false
-    return { path: currentPath!, fileName: basename(currentPath!), undoCount: currentHistory.undoCount, redoCount: currentHistory.redoCount }
+    finishDocumentSave(saveToken)
+    return savedDocumentResult(currentPath!, currentHistory)
   } catch (error) {
     throw friendlySaveError(error)
   }
@@ -505,20 +565,25 @@ async function saveDocumentAs() {
   }
   const result = mainWindow ? await dialog.showSaveDialog(mainWindow, saveOptions) : await dialog.showSaveDialog(saveOptions)
   if (result.canceled || !result.filePath) return null
-  const targetPath = ensureHwpxSavePath(result.filePath)
+  const resolved = resolveSaveAsTarget(result.filePath, existsSync)
+  const overwriteConfirmed = resolved.needsOverwriteConfirm ? await confirmRewrittenSaveAsOverwrite(resolved.targetPath) : false
+  if (!shouldWriteSaveAsTarget(resolved.needsOverwriteConfirm, overwriteConfirmed)) return null
+  const targetPath = resolved.targetPath
+  const saveToken = await beginDocumentSave()
   dialogSelectedPaths.add(targetPath)
   try {
     ensureBackup(targetPath, backedUp)
-    const bytes = await saveHwpxPackage(currentHistory.current)
+    const bytes = await saveHwpxPackage(requireHwpxHistory().current)
     atomicWriteFile(targetPath, bytes)
-    adoptSavedHwpxPath(targetPath)
-    return { path: targetPath, fileName: basename(targetPath), undoCount: currentHistory.undoCount, redoCount: currentHistory.redoCount }
+    adoptSavedHwpxPath(targetPath, saveToken)
+    return savedDocumentResult(targetPath, currentHistory)
   } catch (error) {
     throw friendlySaveError(error)
   }
 }
 
 async function saveDocumentNewVersion() {
+  const saveToken = await beginDocumentSave()
   const currentHistory = requireHwpxHistory()
   const originalPath = currentPath!
   try {
@@ -527,8 +592,8 @@ async function saveDocumentNewVersion() {
     for (let attempt = 0; attempt < 10000; attempt += 1) {
       try {
         exclusiveCreateFile(candidate, bytes)
-        adoptSavedHwpxPath(candidate)
-        return { path: candidate, fileName: basename(candidate), undoCount: currentHistory.undoCount, redoCount: currentHistory.redoCount }
+        adoptSavedHwpxPath(candidate, saveToken)
+        return savedDocumentResult(candidate, currentHistory)
       } catch (error) {
         if (!isFileExistError(error)) throw error
         candidate = nextAvailableVersionPath(candidate, existsSync)

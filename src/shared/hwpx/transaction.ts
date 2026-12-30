@@ -17,10 +17,29 @@ export class PatchHistory {
   private redoStack: PatchTransaction[] = []
   current: HwpxPackage
   private originalBytes: Buffer
+  private revisionValue = 0
+  private mutationChain: Promise<void> = Promise.resolve()
 
   constructor(pkg: HwpxPackage, originalBytes: Buffer) {
     this.current = pkg
     this.originalBytes = originalBytes
+  }
+
+  get revision(): number {
+    return this.revisionValue
+  }
+
+  async waitForIdle(): Promise<void> {
+    await this.mutationChain
+  }
+
+  private enqueueMutation<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.mutationChain.then(work, work)
+    this.mutationChain = run.then(
+      () => undefined,
+      () => undefined
+    )
+    return run
   }
 
   get undoCount(): number {
@@ -40,6 +59,18 @@ export class PatchHistory {
   }
 
   async applyTurn(ops: PatchOp[]): Promise<PatchTransaction> {
+    return this.enqueueMutation(() => this.applyTurnNow(ops))
+  }
+
+  async undo(): Promise<PatchTransaction | null> {
+    return this.enqueueMutation(() => this.undoNow())
+  }
+
+  async redo(): Promise<PatchTransaction | null> {
+    return this.enqueueMutation(() => this.redoNow())
+  }
+
+  private async applyTurnNow(ops: PatchOp[]): Promise<PatchTransaction> {
     const beforeBytes = await saveHwpxPackage(this.current)
     const working = this.current.clone()
     try {
@@ -54,6 +85,7 @@ export class PatchHistory {
         afterBytes
       }
       this.current = working
+      this.revisionValue += 1
       this.undoStack.push(tx)
       this.redoStack = []
       return tx
@@ -63,18 +95,24 @@ export class PatchHistory {
     }
   }
 
-  async undo(): Promise<PatchTransaction | null> {
-    const tx = this.undoStack.pop()
+  private async undoNow(): Promise<PatchTransaction | null> {
+    const tx = this.undoStack[this.undoStack.length - 1]
     if (!tx) return null
-    this.current = await restorePackage(tx.beforeBytes)
+    const restored = await restorePackage(tx.beforeBytes)
+    this.undoStack.pop()
+    this.current = restored
+    this.revisionValue += 1
     this.redoStack.push(tx)
     return tx
   }
 
-  async redo(): Promise<PatchTransaction | null> {
-    const tx = this.redoStack.pop()
+  private async redoNow(): Promise<PatchTransaction | null> {
+    const tx = this.redoStack[this.redoStack.length - 1]
     if (!tx) return null
-    this.current = await restorePackage(tx.afterBytes)
+    const restored = await restorePackage(tx.afterBytes)
+    this.redoStack.pop()
+    this.current = restored
+    this.revisionValue += 1
     this.undoStack.push(tx)
     return tx
   }

@@ -22,6 +22,26 @@ export function ensureHwpxSavePath(filePath: string): string {
   return `${filePath.slice(0, -ext.length)}${HWPX_SAVE_EXTENSION}`
 }
 
+export function saveAsNeedsOverwriteConfirm(selectedPath: string, actualPath: string, actualExists: boolean): boolean {
+  return selectedPath !== actualPath && actualExists
+}
+
+export function resolveSaveAsTarget(
+  selectedPath: string,
+  exists: (filePath: string) => boolean
+): { selectedPath: string; targetPath: string; needsOverwriteConfirm: boolean } {
+  const targetPath = ensureHwpxSavePath(selectedPath)
+  return {
+    selectedPath,
+    targetPath,
+    needsOverwriteConfirm: saveAsNeedsOverwriteConfirm(selectedPath, targetPath, exists(targetPath))
+  }
+}
+
+export function shouldWriteSaveAsTarget(needsOverwriteConfirm: boolean, overwriteConfirmed: boolean): boolean {
+  return !needsOverwriteConfirm || overwriteConfirmed
+}
+
 export function stemWithoutHwpxExtension(fileName: string): string {
   const ext = extname(fileName)
   if (ext.toLowerCase() === HWPX_SAVE_EXTENSION || ext.toLowerCase() === '.hwp') {

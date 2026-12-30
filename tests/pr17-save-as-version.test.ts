@@ -105,7 +105,7 @@ describe('PR17 save as and new version', () => {
     expect(main).toContain("ipcMain.handle('document:saveAs'")
     expect(main).toContain("ipcMain.handle('document:saveVersion'")
     expect(main).toContain('dialog.showSaveDialog')
-    expect(main).toContain('ensureHwpxSavePath(result.filePath)')
+    expect(main).toContain('resolveSaveAsTarget(result.filePath, existsSync)')
     expect(main).toContain('dialogSelectedPaths.add(targetPath)')
     expect(main).toContain('exclusiveCreateFile')
     expect(main).toContain('ensureBackup(targetPath, backedUp)')
