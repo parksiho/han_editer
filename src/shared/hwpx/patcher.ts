@@ -1452,7 +1452,15 @@ function resolveMarkedCellParagraph(
   let paras = cellDirectParagraphs(cell)
   if (paras.length === 0) paras = [ensureCellHasParagraph(cell, doc)]
   const marked = paras.find((para) => paragraphHasMark(para, mark))
-  if (marked) return marked
+  if (marked) {
+    const markerText = mark === 'wireframe-changed' ? '<변경화면>' : '<기존화면>'
+    const marker = paras.find((para) => normalizeLayoutMarker(paragraphDirectText(para)) === markerText)
+    if (marker) {
+      moveParagraphAfter(marked, marker)
+      sessionFor(batch, sectionPath).dirty = true
+    }
+    return marked
+  }
 
   if (mark === 'wireframe-existing' || mark === 'wireframe-changed') {
     ensureCellLayoutMarker(batch, sectionPath, cell, '<기존화면>')
@@ -1463,30 +1471,45 @@ function resolveMarkedCellParagraph(
   const existingIndex = paras.findIndex((para) => normalizeLayoutMarker(paragraphDirectText(para)) === '<기존화면>')
   const changedIndex = paras.findIndex((para) => normalizeLayoutMarker(paragraphDirectText(para)) === '<변경화면>')
 
+  const markerIndex = mark === 'wireframe-changed' ? changedIndex : existingIndex
+  if (markerIndex >= 0) {
+    return placeImageParagraphAfterMarker(batch, sectionPath, cell, doc, paras, markerIndex)
+  }
+
   if (mark === 'wireframe-changed') {
-    const start = changedIndex >= 0 ? changedIndex : paras.length - 1
-    const free = paras.slice(start + 1).find((para) => paragraphIsFreeForImage(para))
-    if (free) return free
-    const created = createEmptyCellParagraph(paras[Math.max(0, start)], doc)
+    const created = createEmptyCellParagraph(paras[paras.length - 1], doc)
     insertAfter(paras[paras.length - 1], created)
     sessionFor(batch, sectionPath).dirty = true
     return created
   }
 
-  if (existingIndex < 0) {
-    const free = paras.find((para) => paragraphIsFreeForImage(para))
-    if (free) return free
-    const created = createEmptyCellParagraph(paras[0], doc)
-    insertAfter(paras[paras.length - 1], created)
-    sessionFor(batch, sectionPath).dirty = true
-    return created
-  }
-  const slotEnd = changedIndex >= 0 ? changedIndex : paras.length
-  const free = paras.slice(existingIndex + 1, slotEnd).find((para) => paragraphIsFreeForImage(para))
+  const free = paras.find((para) => paragraphIsFreeForImage(para))
   if (free) return free
-  const anchor = changedIndex > existingIndex ? paras[changedIndex - 1] : paras[paras.length - 1]
-  const created = createEmptyCellParagraph(paras[existingIndex], doc)
-  insertAfter(anchor && anchor !== paras[changedIndex] ? anchor : paras[existingIndex], created)
+  const created = createEmptyCellParagraph(paras[0], doc)
+  insertAfter(paras[paras.length - 1], created)
+  sessionFor(batch, sectionPath).dirty = true
+  return created
+}
+
+function moveParagraphAfter(para: XmlElement, anchor: XmlElement): void {
+  if (para === anchor || anchor.nextSibling === para) return
+  para.parentNode?.removeChild(para)
+  insertAfter(anchor, para)
+}
+
+function placeImageParagraphAfterMarker(
+  batch: PatchBatch,
+  sectionPath: string,
+  _cell: XmlElement,
+  doc: XmlDocument,
+  paras: XmlElement[],
+  markerIndex: number
+): XmlElement {
+  const marker = paras[markerIndex]
+  const next = paras[markerIndex + 1]
+  if (next && paragraphIsFreeForImage(next)) return next
+  const created = createEmptyCellParagraph(marker, doc)
+  insertAfter(marker, created)
   sessionFor(batch, sectionPath).dirty = true
   return created
 }

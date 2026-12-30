@@ -1,6 +1,6 @@
 import { containsExecutableMarkup } from '../capture/marker-schema'
 
-export const WIREFRAME_CARD_TYPES = ['kpi', 'table', 'line', 'bar', 'spark', 'progress'] as const
+export const WIREFRAME_CARD_TYPES = ['kpi', 'table', 'line', 'bar', 'spark', 'progress', 'input', 'button', 'select', 'checkbox', 'query'] as const
 export type WireframeCardType = (typeof WIREFRAME_CARD_TYPES)[number]
 
 export const WIREFRAME_GRID_COLS_MIN = 1
@@ -49,8 +49,8 @@ export interface WireframeCard {
 
 export interface WireframeScreen {
   title: string
-  sidebar: WireframeSidebar
-  topBar: WireframeTopBar
+  sidebar?: WireframeSidebar
+  topBar?: WireframeTopBar
   grid: WireframeGrid
   cards: WireframeCard[]
 }
@@ -136,13 +136,23 @@ function isFailure(value: unknown): value is WireframeParseFailure {
   return Boolean(value) && typeof value === 'object' && (value as WireframeParseFailure).ok === false
 }
 
-function readStringList(value: unknown, field: string, maxItems: number, maxLen = WIREFRAME_LABEL_MAX): string[] | WireframeParseFailure {
+function normalizeListItem(value: unknown): unknown {
+  if (typeof value === 'string') return value
+  if (!isRecord(value)) return value
+  for (const key of ['label', 'name', 'title', 'text']) {
+    if (typeof value[key] === 'string') return value[key]
+  }
+  return value
+}
+
+function readStringList(value: unknown, field: string, maxItems: number, maxLen = WIREFRAME_LABEL_MAX, normalizeObjects = false): string[] | WireframeParseFailure {
   if (!Array.isArray(value)) return fail(`${field}이 배열이 아닙니다.`)
   if (value.length === 0) return fail(`${field}이 비어 있습니다.`)
   if (value.length > maxItems) return fail(`${field}은 최대 ${maxItems}개까지입니다.`)
   const out: string[] = []
   for (let i = 0; i < value.length; i++) {
-    const item = readLabel(value[i], `${field} ${i + 1}`, maxLen)
+    const raw = normalizeObjects ? normalizeListItem(value[i]) : value[i]
+    const item = readLabel(raw, `${field} ${i + 1}`, maxLen)
     if (isFailure(item)) return item
     out.push(item)
   }
@@ -266,12 +276,13 @@ function readCard(value: unknown, index: number, screenName: string, grid: Wiref
     return fail(`${screenName} 카드 ${index + 1}의 범례는 선 그래프에만 쓸 수 있습니다.`)
   }
 
-  if (type === 'progress') {
-    const items = readStringList(value.items, `${screenName} 카드 ${index + 1} 진행 항목`, 8)
+  if (type === 'progress' || type === 'select' || type === 'checkbox' || type === 'query') {
+    const source = type === 'checkbox' && value.items == null ? [title] : value.items
+    const items = readStringList(source, `${screenName} 카드 ${index + 1} 항목`, 8, WIREFRAME_LABEL_MAX, true)
     if (isFailure(items)) return items
     card.items = items
   } else if (value.items != null) {
-    return fail(`${screenName} 카드 ${index + 1}의 진행 항목은 진행 막대에만 쓸 수 있습니다.`)
+    return fail(`${screenName} 카드 ${index + 1}의 항목은 진행 막대·선택 상자·체크박스·조회조건에만 쓸 수 있습니다.`)
   }
 
   return card
@@ -282,10 +293,18 @@ function readScreen(value: unknown, screenName: string): WireframeScreen | Wiref
   if (extraKeys(value, SCREEN_KEYS)) return fail(`${screenName}에 허용되지 않은 필드가 있습니다.`)
   const title = readLabel(value.title, `${screenName} 제목`, WIREFRAME_TITLE_MAX)
   if (isFailure(title)) return title
-  const sidebar = readSidebar(value.sidebar, screenName)
-  if (isFailure(sidebar)) return sidebar
-  const topBar = readTopBar(value.topBar, screenName)
-  if (isFailure(topBar)) return topBar
+  let sidebar: WireframeSidebar | undefined
+  if (value.sidebar != null) {
+    const parsedSidebar = readSidebar(value.sidebar, screenName)
+    if (isFailure(parsedSidebar)) return parsedSidebar
+    sidebar = parsedSidebar
+  }
+  let topBar: WireframeTopBar | undefined
+  if (value.topBar != null) {
+    const parsedTopBar = readTopBar(value.topBar, screenName)
+    if (isFailure(parsedTopBar)) return parsedTopBar
+    topBar = parsedTopBar
+  }
   const grid = readGrid(value.grid, screenName)
   if (isFailure(grid)) return grid
   if (!Array.isArray(value.cards)) return fail(`${screenName} 카드 배열이 없습니다.`)
@@ -308,7 +327,10 @@ function readScreen(value: unknown, screenName: string): WireframeScreen | Wiref
   if (new Set(numbers).size !== numbers.length) {
     return fail(`${screenName} 카드 번호가 중복되었습니다.`)
   }
-  return { title, sidebar, topBar, grid, cards }
+  const screen: WireframeScreen = { title, grid, cards }
+  if (sidebar) screen.sidebar = sidebar
+  if (topBar) screen.topBar = topBar
+  return screen
 }
 
 export function validateWireframeDocument(value: unknown): WireframeParseResult {

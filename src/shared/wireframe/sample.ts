@@ -80,8 +80,25 @@ function changedScreen(): WireframeScreen {
   }
 }
 
+function loginScreen(title: string): WireframeScreen {
+  return {
+    title,
+    grid: { cols: 1, rows: 4 },
+    cards: [
+      { type: 'input', n: 1, title: '아이디', col: 0, row: 0, colSpan: 1, rowSpan: 1 },
+      { type: 'input', n: 2, title: '비밀번호', col: 0, row: 1, colSpan: 1, rowSpan: 1 },
+      { type: 'checkbox', title: '아이디 저장', col: 0, row: 2, colSpan: 1, rowSpan: 1, items: ['아이디 저장'] },
+      { type: 'button', n: 3, title: '로그인', col: 0, row: 3, colSpan: 1, rowSpan: 1 }
+    ]
+  }
+}
+
 export function sampleWireframeDocument(): WireframeDocument {
   return { existing: existingScreen(), changed: changedScreen() }
+}
+
+export function sampleLoginWireframeDocument(): WireframeDocument {
+  return { existing: loginScreen('로그인 (기존)'), changed: loginScreen('로그인') }
 }
 
 export const SAMPLE_WIREFRAME_DESCRIPTION = [

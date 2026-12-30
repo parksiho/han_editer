@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { parseWireframeJson, validateWireframeDocument, wireframeDescriptionMarkers } from '../src/shared/wireframe/schema'
-import { sampleWireframeDocument, SAMPLE_WIREFRAME_DESCRIPTION } from '../src/shared/wireframe/sample'
+import { sampleLoginWireframeDocument, sampleWireframeDocument, SAMPLE_WIREFRAME_DESCRIPTION } from '../src/shared/wireframe/sample'
 import { renderWireframeSvg } from '../src/shared/wireframe/svg'
 import { matchMarkersToDescription } from '../src/shared/capture/description-check'
 import { createSolidPng } from '../src/shared/capture/png-markers'
@@ -22,20 +22,20 @@ function cellXml(opts: { col: number; row: number; text?: string; paragraphs?: s
   return `<hp:tc name="" header="${opts.header ?? '0'}" hasMargin="0" protect="0" editable="0" dirty="0" borderFillIDRef="2"><hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="CENTER" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">${body}</hp:subList><hp:cellAddr colAddr="${opts.col}" rowAddr="${opts.row}"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="${opts.width}" height="${opts.height}"/><hp:cellMargin left="140" right="140" top="140" bottom="140"/></hp:tc>`
 }
 
-function screenCardTableXml(): string {
+function screenCardTableXml(layoutParagraphs = ['&lt;기존화면&gt;', '&lt;변경화면&gt;']): string {
   const rows = [
     `<hp:tr>${cellXml({ col: 0, row: 0, text: '화면 ID', header: '1', width: 8000, height: 1800, paraId: '4101' })}${cellXml({ col: 1, row: 0, text: '', width: 34520, height: 1800, paraId: '4102' })}</hp:tr>`,
-    `<hp:tr>${cellXml({ col: 0, row: 1, text: '화면 구성', header: '1', width: 8000, height: 3600, paraId: '4103' })}${cellXml({ col: 1, row: 1, paragraphs: ['&lt;기존화면&gt;', '&lt;변경화면&gt;'], width: 34520, height: 3600, paraId: '4104' })}</hp:tr>`,
+    `<hp:tr>${cellXml({ col: 0, row: 1, text: '화면 구성', header: '1', width: 8000, height: 3600, paraId: '4103' })}${cellXml({ col: 1, row: 1, paragraphs: layoutParagraphs, width: 34520, height: 3600, paraId: '4104' })}</hp:tr>`,
     `<hp:tr>${cellXml({ col: 0, row: 2, text: '주요 항목 설명', header: '1', width: 8000, height: 2400, paraId: '4106' })}${cellXml({ col: 1, row: 2, paragraphs: SAMPLE_WIREFRAME_DESCRIPTION.split('\n').map((line) => line.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')), width: 34520, height: 2400, paraId: '4107' })}</hp:tr>`
   ]
   return `<hp:tbl id="9101" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="1" rowCnt="3" colCnt="2" cellSpacing="0" borderFillIDRef="2" noAdjust="0"><hp:sz width="42520" widthRelTo="ABSOLUTE" height="10800" heightRelTo="ABSOLUTE" protect="0"/><hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/><hp:outMargin left="0" right="0" top="0" bottom="0"/><hp:inMargin left="140" right="140" top="140" bottom="140"/>${rows.join('')}</hp:tbl>`
 }
 
-async function loadScreenCardFixture() {
+async function loadScreenCardFixture(layoutParagraphs?: string[]) {
   const bytes = readFileSync(fixturePath)
   const pkg = await loadHwpxPackage(bytes)
   const xml = pkg.getText('Contents/section0.xml')
-  pkg.setData('Contents/section0.xml', xml.replace('</hs:sec>', `<hp:p id="4000" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="0">${screenCardTableXml()}<hp:t/></hp:run></hp:p></hs:sec>`))
+  pkg.setData('Contents/section0.xml', xml.replace('</hs:sec>', `<hp:p id="4000" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="0">${screenCardTableXml(layoutParagraphs)}<hp:t/></hp:run></hp:p></hs:sec>`))
   return new PatchHistory(pkg, bytes)
 }
 
@@ -204,5 +204,86 @@ describe('wireframe schema, svg, and insert', () => {
     const after = history.current.getText('Contents/section0.xml')
     expect(after).toContain('로그인 화면\n둘째 줄 설명 han-editer:numbered')
     expect(after).not.toContain('로그인 화면 둘째 줄 설명 han-editer:numbered')
+  })
+
+  it('puts wireframe pictures immediately after layout markers even when notes follow', async () => {
+    const history = await loadScreenCardFixture([
+      '&lt;기존화면&gt;',
+      '기존 목록임.',
+      '&lt;변경화면&gt;',
+      '변경 내용: 필터를 추가함.'
+    ])
+    await history.applyTurn([
+      wireframeOp(history, createSolidPng(24, 16, [20, 20, 20, 255]), 'existing'),
+      wireframeOp(history, createSolidPng(24, 16, [70, 70, 70, 255]), 'changed')
+    ])
+    expect(layoutOrder(history)).toEqual(['<기존화면>', '[기존그림]', '기존 목록임.', '<변경화면>', '[변경그림]', '변경 내용: 필터를 추가함.'])
+
+    await history.applyTurn([
+      wireframeOp(history, createSolidPng(24, 16, [5, 5, 5, 255]), 'existing'),
+      wireframeOp(history, createSolidPng(24, 16, [9, 9, 9, 255]), 'changed')
+    ])
+    expect(layoutOrder(history)).toEqual(['<기존화면>', '[기존그림]', '기존 목록임.', '<변경화면>', '[변경그림]', '변경 내용: 필터를 추가함.'])
+    expect(descendants(layoutCell(history), 'pic')).toHaveLength(2)
+  })
+
+  it('normalizes progress items given as objects and still rejects HTML labels', () => {
+    const sample = sampleWireframeDocument()
+    const progress = sample.changed.cards.find((card) => card.type === 'progress')
+    if (!progress) throw new Error('missing progress card')
+    ;(progress as { items: unknown }).items = [{ label: '1호기' }, { label: '2호기' }, { name: '3호기' }]
+    const parsed = validateWireframeDocument(sample)
+    expect(parsed.ok).toBe(true)
+    if (parsed.ok) {
+      expect(parsed.document.changed.cards.find((card) => card.type === 'progress')?.items).toEqual(['1호기', '2호기', '3호기'])
+    }
+
+    const html = sampleWireframeDocument()
+    const bad = html.changed.cards.find((card) => card.type === 'progress')
+    if (!bad) throw new Error('missing progress card')
+    ;(bad as { items: unknown }).items = [{ label: '<script>alert(1)</script>' }]
+    expect(validateWireframeDocument(html).ok).toBe(false)
+  })
+
+  it('accepts form parts, rejects unknown or HTML form labels, and escapes login SVG text', () => {
+    const login = sampleLoginWireframeDocument()
+    expect(validateWireframeDocument(login).ok).toBe(true)
+
+    const query = structuredClone(login)
+    query.changed.cards = [
+      { type: 'query', title: '조회조건', col: 0, row: 0, colSpan: 1, rowSpan: 1, items: ['기간', '설비'] },
+      { type: 'select', title: '상태', col: 0, row: 1, colSpan: 1, rowSpan: 1, items: ['전체', '사용'] },
+      { type: 'button', title: '조회', col: 0, row: 2, colSpan: 1, rowSpan: 1 }
+    ]
+    query.changed.grid = { cols: 1, rows: 3 }
+    expect(validateWireframeDocument(query).ok).toBe(true)
+
+    const unknown = structuredClone(login)
+    ;(unknown.changed.cards[0] as { type: string }).type = 'radio'
+    expect(validateWireframeDocument(unknown).ok).toBe(false)
+
+    const html = structuredClone(login)
+    html.changed.cards[0].title = '<img src=x onerror=alert(1)>'
+    expect(validateWireframeDocument(html).ok).toBe(false)
+
+    const svg = renderWireframeSvg(login.changed)
+    expect(svg).toContain('로그인')
+    expect(svg).toContain('아이디')
+    expect(svg).toContain('비밀번호')
+    expect(svg).toContain('>-</text>')
+    expect(svg).not.toContain('현재 총부하')
+    expect(svg).not.toMatch(/<\s*script\b/i)
+    expect(svg).toContain('Apple SD Gothic Neo')
+    expect(svg).not.toContain('사용자명')
+
+    const escaped = structuredClone(login)
+    escaped.changed.cards[0].title = '아이디 & 계정'
+    const escapedParsed = validateWireframeDocument(escaped)
+    expect(escapedParsed.ok).toBe(true)
+    if (escapedParsed.ok) {
+      const rendered = renderWireframeSvg(escapedParsed.document.changed)
+      expect(rendered).toContain('아이디 &amp; 계정')
+      expect(rendered).not.toContain('아이디 & 계정')
+    }
   })
 })

@@ -75,40 +75,46 @@ export function WireframePreviewModal({ session, busy, onChange, onCancel, onCon
         <label className="field">화면 제목
           <input value={screen.title} onChange={(event) => updateScreen({ ...screen, title: event.target.value })} />
         </label>
-        <div className="wireframe-edit-grid">
-          <label className="field">로고
-            <input value={screen.sidebar.logo} onChange={(event) => updateScreen({ ...screen, sidebar: { ...screen.sidebar, logo: event.target.value } })} />
-          </label>
-          <label className="field">사용자명
-            <input value={screen.sidebar.userName} onChange={(event) => updateScreen({ ...screen, sidebar: { ...screen.sidebar, userName: event.target.value } })} />
-          </label>
-          <label className="field">선택 메뉴
-            <input
-              type="number"
-              min={0}
-              max={Math.max(0, screen.sidebar.items.length - 1)}
-              value={screen.sidebar.selected}
-              onChange={(event) => updateScreen({ ...screen, sidebar: { ...screen.sidebar, selected: Number(event.target.value) } })}
-            />
-          </label>
-          <label className="field">알람
-            <input value={screen.topBar.alarm} onChange={(event) => updateScreen({ ...screen, topBar: { ...screen.topBar, alarm: event.target.value } })} />
-          </label>
-        </div>
-        <label className="field">메뉴 항목
-          <input
-            value={screen.sidebar.items.join(', ')}
-            onChange={(event) =>
-              updateScreen({
-                ...screen,
-                sidebar: {
-                  ...screen.sidebar,
-                  items: event.target.value.split(',').map((item) => item.trim()).filter(Boolean)
+        {screen.sidebar && (
+          <>
+            <div className="wireframe-edit-grid">
+              <label className="field">로고
+                <input value={screen.sidebar.logo} onChange={(event) => updateScreen({ ...screen, sidebar: { ...screen.sidebar!, logo: event.target.value } })} />
+              </label>
+              <label className="field">사용자명
+                <input value={screen.sidebar.userName} onChange={(event) => updateScreen({ ...screen, sidebar: { ...screen.sidebar!, userName: event.target.value } })} />
+              </label>
+              <label className="field">선택 메뉴
+                <input
+                  type="number"
+                  min={0}
+                  max={Math.max(0, screen.sidebar.items.length - 1)}
+                  value={screen.sidebar.selected}
+                  onChange={(event) => updateScreen({ ...screen, sidebar: { ...screen.sidebar!, selected: Number(event.target.value) } })}
+                />
+              </label>
+              {screen.topBar && (
+                <label className="field">알람
+                  <input value={screen.topBar.alarm} onChange={(event) => updateScreen({ ...screen, topBar: { ...screen.topBar!, alarm: event.target.value } })} />
+                </label>
+              )}
+            </div>
+            <label className="field">메뉴 항목
+              <input
+                value={screen.sidebar.items.join(', ')}
+                onChange={(event) =>
+                  updateScreen({
+                    ...screen,
+                    sidebar: {
+                      ...screen.sidebar!,
+                      items: event.target.value.split(',').map((item) => item.trim()).filter(Boolean)
+                    }
+                  })
                 }
-              })
-            }
-          />
-        </label>
+              />
+            </label>
+          </>
+        )}
         <div className="wireframe-card-list">
           {screen.cards.map((card, index) => (
             <div key={`${tab}-${index}`} className="card wireframe-card-edit">

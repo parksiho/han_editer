@@ -7,7 +7,7 @@ export const WIREFRAME_VALUE_PLACEHOLDER = '-'
 const SIDEBAR_W = 148
 const TOPBAR_H = 36
 const PAD = 10
-const FONT = 'WenQuanYi Micro Hei, Noto Sans KR, Malgun Gothic, sans-serif'
+const FONT = 'Apple SD Gothic Neo, WenQuanYi Micro Hei, Noto Sans KR, Malgun Gothic, sans-serif'
 
 export function escapeSvgText(text: string): string {
   return text
@@ -179,17 +179,86 @@ function drawCard(card: WireframeCard, x: number, y: number, w: number, h: numbe
   else if (card.type === 'line') parts.push(drawLineChart(card, x, y, w, h, seed))
   else if (card.type === 'bar') parts.push(drawBarChart(card, x, y, w, h, seed))
   else if (card.type === 'spark') parts.push(drawSpark(card, x, y, w, h, seed))
-  else parts.push(drawProgress(card, x, y, w, h, seed))
+  else if (card.type === 'progress') parts.push(drawProgress(card, x, y, w, h, seed))
+  else if (card.type === 'input') parts.push(drawInput(card, x, y, w, h))
+  else if (card.type === 'button') parts.push(drawButton(card, x, y, w, h))
+  else if (card.type === 'select') parts.push(drawSelect(card, x, y, w, h))
+  else if (card.type === 'checkbox') parts.push(drawCheckbox(card, x, y, w, h))
+  else parts.push(drawQuery(card, x, y, w, h))
+  return parts.join('')
+}
+
+function drawInput(_card: WireframeCard, x: number, y: number, w: number, h: number): string {
+  const boxY = y + Math.min(28, h * 0.38)
+  return [
+    rect(x + 8, boxY, w - 16, Math.max(18, h - (boxY - y) - 10), '#f7f7f7', '#9a9a9a'),
+    textEl(x + 14, boxY + 14, WIREFRAME_VALUE_PLACEHOLDER, { size: 11, fill: '#666' })
+  ].join('')
+}
+
+function drawButton(card: WireframeCard, x: number, y: number, w: number, h: number): string {
+  const bw = Math.min(w - 16, 120)
+  const bh = 22
+  const bx = x + (w - bw) / 2
+  const by = y + (h - bh) / 2 + 4
+  return [
+    rect(bx, by, bw, bh, '#d9d9d9', '#666'),
+    textEl(bx + bw / 2, by + 15, clip(card.title, 12), { size: 11, anchor: 'middle', weight: '700' })
+  ].join('')
+}
+
+function drawSelect(card: WireframeCard, x: number, y: number, w: number, h: number): string {
+  const boxY = y + Math.min(28, h * 0.38)
+  const label = card.items?.[0] ?? WIREFRAME_VALUE_PLACEHOLDER
+  return [
+    rect(x + 8, boxY, w - 16, Math.max(18, h - (boxY - y) - 10), '#f7f7f7', '#9a9a9a'),
+    textEl(x + 14, boxY + 14, clip(label, 14), { size: 11, fill: '#444' }),
+    textEl(x + w - 18, boxY + 14, '▾', { size: 11, anchor: 'middle' })
+  ].join('')
+}
+
+function drawCheckbox(card: WireframeCard, x: number, y: number, w: number, h: number): string {
+  const items = card.items ?? [card.title]
+  const parts: string[] = []
+  items.forEach((item, index) => {
+    const iy = y + 30 + index * 18
+    if (iy + 12 > y + h) return
+    parts.push(rect(x + 10, iy, 12, 12, '#fff', '#666'))
+    parts.push(textEl(x + 28, iy + 10, clip(item, 16), { size: 10 }))
+  })
+  void w
+  return parts.join('')
+}
+
+function drawQuery(card: WireframeCard, x: number, y: number, w: number, h: number): string {
+  const items = card.items ?? ['조건']
+  const parts: string[] = []
+  const top = y + 28
+  const gap = 8
+  const slotW = Math.max(48, (w - 16 - gap * items.length) / Math.max(1, items.length) - 8)
+  items.forEach((item, index) => {
+    const ix = x + 8 + index * (slotW + 36)
+    parts.push(textEl(ix, top + 10, clip(item, 8), { size: 9 }))
+    parts.push(rect(ix, top + 14, slotW, 18, '#f7f7f7', '#9a9a9a'))
+    parts.push(textEl(ix + 6, top + 27, WIREFRAME_VALUE_PLACEHOLDER, { size: 10, fill: '#666' }))
+  })
+  const btnX = x + w - 52
+  parts.push(rect(btnX, top + 14, 42, 18, '#d9d9d9', '#666'))
+  parts.push(textEl(btnX + 21, top + 27, '조회', { size: 10, anchor: 'middle', weight: '700' }))
+  void h
   return parts.join('')
 }
 
 export function renderWireframeSvg(screen: WireframeScreen, size?: { width?: number; height?: number }): string {
   const width = size?.width ?? WIREFRAME_SVG_WIDTH
   const height = size?.height ?? WIREFRAME_SVG_HEIGHT
-  const contentX = SIDEBAR_W
-  const contentW = width - SIDEBAR_W
+  const hasSidebar = Boolean(screen.sidebar)
+  const hasTopBar = Boolean(screen.topBar)
+  const contentX = hasSidebar ? SIDEBAR_W : 0
+  const contentW = width - contentX
+  const topH = hasTopBar ? TOPBAR_H : 0
   const gridX = contentX + PAD
-  const gridY = TOPBAR_H + 28
+  const gridY = topH + 28
   const gridW = contentW - PAD * 2
   const gridH = height - gridY - PAD
   const cellW = gridW / screen.grid.cols
@@ -198,34 +267,38 @@ export function renderWireframeSvg(screen: WireframeScreen, size?: { width?: num
 
   const parts: string[] = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
-    rect(0, 0, width, height, '#f3f3f3', '#f3f3f3', 0),
-    rect(0, 0, SIDEBAR_W, height, '#e6e6e6', '#cfcfcf'),
-    rect(8, 10, 28, 28, '#bdbdbd', '#8a8a8a'),
-    textEl(42, 28, clip(screen.sidebar.logo, 10), { size: 11, weight: '700' }),
-    textEl(12, 56, clip(screen.sidebar.userName, 12), { size: 10, fill: '#444' })
+    rect(0, 0, width, height, '#f3f3f3', '#f3f3f3', 0)
   ]
 
-  screen.sidebar.items.forEach((item, index) => {
-    const iy = 70 + index * 26
-    const selected = index === screen.sidebar.selected
-    parts.push(rect(8, iy, SIDEBAR_W - 16, 22, selected ? '#cfcfcf' : '#e6e6e6', selected ? '#666' : '#e6e6e6'))
-    if (selected) parts.push(`<rect x="8" y="${iy}" width="4" height="22" fill="#222"/>`)
-    parts.push(textEl(18, iy + 15, clip(item, 12), { size: 10, weight: selected ? '700' : '400' }))
-  })
+  if (screen.sidebar) {
+    parts.push(rect(0, 0, SIDEBAR_W, height, '#e6e6e6', '#cfcfcf'))
+    parts.push(rect(8, 10, 28, 28, '#bdbdbd', '#8a8a8a'))
+    parts.push(textEl(42, 28, clip(screen.sidebar.logo, 10), { size: 11, weight: '700' }))
+    parts.push(textEl(12, 56, clip(screen.sidebar.userName, 12), { size: 10, fill: '#444' }))
+    screen.sidebar.items.forEach((item, index) => {
+      const iy = 70 + index * 26
+      const selected = index === screen.sidebar!.selected
+      parts.push(rect(8, iy, SIDEBAR_W - 16, 22, selected ? '#cfcfcf' : '#e6e6e6', selected ? '#666' : '#e6e6e6'))
+      if (selected) parts.push(`<rect x="8" y="${iy}" width="4" height="22" fill="#222"/>`)
+      parts.push(textEl(18, iy + 15, clip(item, 12), { size: 10, weight: selected ? '700' : '400' }))
+    })
+  }
 
-  parts.push(rect(contentX, 0, contentW, TOPBAR_H, '#fafafa', '#d0d0d0'))
-  const chips: string[] = []
-  if (screen.topBar.temperature) chips.push('온도 -')
-  if (screen.topBar.humidity) chips.push('습도 -')
-  if (screen.topBar.time) chips.push('시간 --:--')
-  chips.forEach((chip, index) => {
-    parts.push(textEl(contentX + 12 + index * 78, 23, chip, { size: 10, fill: '#444' }))
-  })
-  const alarmX = width - 78
-  parts.push(rect(alarmX, 8, 66, 20, '#ddd', '#888'))
-  parts.push(textEl(alarmX + 33, 22, clip(screen.topBar.alarm, 8), { size: 10, anchor: 'middle' }))
+  if (screen.topBar) {
+    parts.push(rect(contentX, 0, contentW, TOPBAR_H, '#fafafa', '#d0d0d0'))
+    const chips: string[] = []
+    if (screen.topBar.temperature) chips.push('온도 -')
+    if (screen.topBar.humidity) chips.push('습도 -')
+    if (screen.topBar.time) chips.push('시간 --:--')
+    chips.forEach((chip, index) => {
+      parts.push(textEl(contentX + 12 + index * 78, 23, chip, { size: 10, fill: '#444' }))
+    })
+    const alarmX = width - 78
+    parts.push(rect(alarmX, 8, 66, 20, '#ddd', '#888'))
+    parts.push(textEl(alarmX + 33, 22, clip(screen.topBar.alarm, 8), { size: 10, anchor: 'middle' }))
+  }
 
-  parts.push(textEl(contentX + PAD, TOPBAR_H + 20, clip(screen.title, 28), { size: 14, weight: '700' }))
+  parts.push(textEl(contentX + PAD, topH + 20, clip(screen.title, 28), { size: 14, weight: '700' }))
 
   screen.cards.forEach((card, index) => {
     const x = gridX + card.col * cellW + gap / 2
