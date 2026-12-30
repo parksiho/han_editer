@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { exclusiveCreateFile, isFileExistError } from '../src/shared/hwpx/file-safety'
+import { ensureBackup, exclusiveCreateFile, isFileExistError } from '../src/shared/hwpx/file-safety'
 import {
   canSaveHwpxDocument,
   documentWindowTitle,
@@ -10,6 +10,7 @@ import {
   nextAvailableVersionPath,
   nextVersionFileName
 } from '../src/shared/hwpx/save-as'
+import { shouldProceedAfterUnsavedPrompt } from '../src/shared/hwpx/unsaved-prompt'
 import { HWP_SAVE_DISABLED_NOTICE } from '../src/shared/types'
 
 const temps: string[] = []
@@ -75,6 +76,27 @@ describe('PR17 save as and new version', () => {
     expect(documentWindowTitle('보고서_V1.1.hwpx')).toContain('보고서_V1.1.hwpx')
   })
 
+  it('backs up an existing save-as target even when it is the current path', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'han-saveas-bak-'))
+    temps.push(dir)
+    const current = join(dir, '보고서_V1.0.hwpx')
+    writeFileSync(current, 'original-bytes')
+    const backedUp = new Set<string>()
+    const backup = ensureBackup(current, backedUp)
+    expect(backup).toBeTruthy()
+    expect(existsSync(backup!)).toBe(true)
+    expect(readFileSync(backup!, 'utf8')).toBe('original-bytes')
+    expect(ensureBackup(current, backedUp)).toBeNull()
+  })
+
+  it('decides whether to proceed after an unsaved-changes prompt', () => {
+    expect(shouldProceedAfterUnsavedPrompt({ dirty: false })).toBe(true)
+    expect(shouldProceedAfterUnsavedPrompt({ dirty: true, decision: 'cancel' })).toBe(false)
+    expect(shouldProceedAfterUnsavedPrompt({ dirty: true, decision: 'discard' })).toBe(true)
+    expect(shouldProceedAfterUnsavedPrompt({ dirty: true, decision: 'save', saveSucceeded: true })).toBe(true)
+    expect(shouldProceedAfterUnsavedPrompt({ dirty: true, decision: 'save', saveSucceeded: false })).toBe(false)
+  })
+
   it('wires save-as, new version, dirty open confirm, and dialog-only write allowlisting', () => {
     const main = readFileSync(join(process.cwd(), 'src/main/index.ts'), 'utf8')
     const preload = readFileSync(join(process.cwd(), 'src/preload/index.ts'), 'utf8')
@@ -86,6 +108,9 @@ describe('PR17 save as and new version', () => {
     expect(main).toContain('ensureHwpxSavePath(result.filePath)')
     expect(main).toContain('dialogSelectedPaths.add(targetPath)')
     expect(main).toContain('exclusiveCreateFile')
+    expect(main).toContain('ensureBackup(targetPath, backedUp)')
+    expect(main).not.toContain('targetPath !== currentPath')
+    expect(main).toContain('shouldProceedAfterUnsavedPrompt')
     expect(main).toContain('allowOpenAnotherDocument')
     expect(main).toContain('문서를 저장한 뒤 다른 문서를 열까요?')
     expect(main).toContain("buttons: ['저장', '저장 안 함', '취소']")

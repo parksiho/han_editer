@@ -16,6 +16,7 @@ import { indexHwpxPackage } from '../shared/hwpx/indexer'
 import { PatchHistory } from '../shared/hwpx/transaction'
 import { atomicWriteFile, ensureBackup, exclusiveCreateFile, friendlySaveError, isFileExistError, readFileBuffer } from '../shared/hwpx/file-safety'
 import { canSaveHwpxDocument, documentWindowTitle, ensureHwpxSavePath, nextAvailableVersionPath } from '../shared/hwpx/save-as'
+import { shouldProceedAfterUnsavedPrompt, type UnsavedDecision } from '../shared/hwpx/unsaved-prompt'
 import { ProjectHub } from '../shared/refs/project-hub'
 import { extractTextFromFile } from '../shared/refs/extract-text'
 import { REFERENCE_FILE_DIALOG_FILTERS } from '../shared/refs/allowed-formats'
@@ -290,8 +291,6 @@ function isAllowedAppNavigation(url: string): boolean {
   return Boolean(devUrl && url.startsWith(devUrl))
 }
 
-type UnsavedDecision = 'save' | 'discard' | 'cancel'
-
 async function askUnsavedChanges(detail: string): Promise<UnsavedDecision> {
   if (!mainWindow) return 'cancel'
   const result = await dialog.showMessageBox(mainWindow, {
@@ -325,22 +324,23 @@ async function saveCurrentDocumentOrShowError(): Promise<boolean> {
   }
 }
 
+async function resolveUnsavedPrompt(detail: string): Promise<boolean> {
+  if (shouldProceedAfterUnsavedPrompt({ dirty: documentDirty })) return true
+  const decision = await askUnsavedChanges(detail)
+  const saveSucceeded = decision === 'save' ? await saveCurrentDocumentOrShowError() : undefined
+  return shouldProceedAfterUnsavedPrompt({ dirty: true, decision, saveSucceeded })
+}
+
 async function confirmClose(): Promise<void> {
   if (!mainWindow) return
-  const decision = await askUnsavedChanges('문서를 저장한 뒤 닫을까요?')
-  if (decision === 'cancel') return
-  if (decision === 'save' && !(await saveCurrentDocumentOrShowError())) return
+  if (!(await resolveUnsavedPrompt('문서를 저장한 뒤 닫을까요?'))) return
   documentDirty = false
   allowClose = true
   mainWindow.close()
 }
 
 async function allowOpenAnotherDocument(): Promise<boolean> {
-  if (!documentDirty) return true
-  const decision = await askUnsavedChanges('문서를 저장한 뒤 다른 문서를 열까요?')
-  if (decision === 'cancel') return false
-  if (decision === 'save') return saveCurrentDocumentOrShowError()
-  return true
+  return resolveUnsavedPrompt('문서를 저장한 뒤 다른 문서를 열까요?')
 }
 
 function capturePermission(): CapturePermissionStatus {
@@ -508,7 +508,7 @@ async function saveDocumentAs() {
   const targetPath = ensureHwpxSavePath(result.filePath)
   dialogSelectedPaths.add(targetPath)
   try {
-    if (existsSync(targetPath) && targetPath !== currentPath) ensureBackup(targetPath, backedUp)
+    ensureBackup(targetPath, backedUp)
     const bytes = await saveHwpxPackage(currentHistory.current)
     atomicWriteFile(targetPath, bytes)
     adoptSavedHwpxPath(targetPath)
