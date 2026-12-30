@@ -171,7 +171,7 @@ describe('P1 regression', () => {
     expect(Math.abs(width / height - 2)).toBeLessThan(0.05)
   })
 
-  it('strips illegal XML control characters and stores multiline text with line breaks', async () => {
+  it('strips illegal XML control characters and stores multiline cell text as separate paragraphs', async () => {
     const { pkg, bytes } = await loadFixture()
     const history = new PatchHistory(pkg, bytes)
     const cell = history.index().formSlots.find((s) => s.labelText === '과제명')!.targetNodeId
@@ -184,8 +184,8 @@ describe('P1 regression', () => {
     ])
     const xml = history.current.getText('Contents/section0.xml')
     expect(xml).not.toMatch(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/)
-    expect(xml).toContain('<hp:lineBreak')
     expect(history.index().cells.find((c) => c.nodeId === cell)?.text).toBe('첫줄\n둘째줄')
+    expect(history.index().cells.find((c) => c.nodeId === cell)?.paragraphIds.length).toBe(2)
   })
 
   it('rejects projectId path traversal and unregistered extract paths', async () => {

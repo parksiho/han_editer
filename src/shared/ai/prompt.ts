@@ -1,4 +1,5 @@
 import type { DocumentIndex, FormSlot } from '../types'
+import { collectGuideTargets } from './proposal-prepare'
 
 export const ANTI_FABRICATION_RULE =
   '참고 문서나 사용자 메시지에 없는 수치, 날짜, 사양, 성능 지표를 절대 만들어내지 마십시오. 필요한 수치나 세부 정보가 참고 자료에서 확인되지 않으면 반드시 정확한 자리표시자 형식 `[확인 필요: ○○○]` 을 넣으십시오. 예: `[확인 필요: 전력 절감률 %]`.'
@@ -144,6 +145,9 @@ function promptInstructionLines(options: BuildPromptOptions): string[] {
     '슬롯을 채울 때는 고유한 nodeId를 사용하십시오. 라벨이 없거나 여러 슬롯과 일치하면 추측하지 말고 오류로 보고하십시오.',
     '이미 값이 있는 칸도 다시 고칠 수 있습니다. current 값이 잘리지 않았으면 칸은 fill_table_cell, 본문 문단은 update_paragraph 로 제안하십시오.',
     'truncated=true 인 대상은 현재 값의 일부만 전달된 것입니다. 이 대상은 replace_text 로만 부분 수정하고, fill_table_cell 이나 update_paragraph 로 전체를 덮어쓰지 마십시오.',
+    '칸 목록은 newText 줄바꿈(\\n)으로 나누고, <기존화면>/<변경화면> 표시 문구는 유지하십시오.',
+    '상자 선 문자(│┌─┐└, U+2500–U+257F)로 화면을 그리지 말고, 필요하면 `[확인 필요: 와이어프레임]` 만 남기십시오.',
+    '안내문이 있으면 칸을 채울 때 drop_guides 를 포함하고, 아래 안내문 대상 nodeId를 참고하십시오.',
     ANTI_FABRICATION_RULE,
     PROMPT_INJECTION_DEFENSE_RULE,
     '확인되지 않은 값은 빈칸으로 두지 말고 `[확인 필요: ○○○]` 형식으로 남기십시오.',
@@ -214,6 +218,8 @@ export function buildSystemPromptBundle(
     })
   ]
 
+  const guideTargets = index ? collectGuideTargets(index).slice(0, 20) : []
+  const guideLines = guideTargets.map((item) => `- guide ${item.nodeId} | text="${clipPromptValue(item.text, 80).text}"`)
   const instructionText = promptInstructionLines(options).join('\n')
   let used = estimatePromptTokens(instructionText)
   const headerCandidates: Array<{ line: string; score: number; index: number }> = []
@@ -247,6 +253,7 @@ export function buildSystemPromptBundle(
     instructionText,
     '표 머리글:',
     headerLines.join('\n') || '(머리글 없음)',
+    ...(guideLines.length ? ['안내문 대상:', guideLines.join('\n')] : []),
     '사용 가능한 서식 슬롯:',
     '(슬롯 없음)',
     '사용 가능한 본문 문단:',
@@ -283,6 +290,7 @@ export function buildSystemPromptBundle(
       ...promptInstructionLines(options),
       '표 머리글:',
       headers.join('\n') || '(머리글 없음)',
+      ...(guideLines.length ? ['안내문 대상:', guideLines.join('\n')] : []),
       '사용 가능한 서식 슬롯:',
       slotLines.join('\n') || '(슬롯 없음)',
       '사용 가능한 본문 문단:',
@@ -411,7 +419,8 @@ export const PATCH_TOOLS = [
   },
   {
     name: 'fill_table_cell',
-    description: '표 셀 텍스트만 채웁니다. 병합/주소/테두리는 변경하지 않습니다. nodeId가 없으면 유일한 label로만 대상을 찾습니다.',
+    description:
+      '표 셀 텍스트만 채웁니다. 병합/주소/테두리는 변경하지 않습니다. newText의 줄바꿈은 칸 안 별도 문단이 됩니다. <기존화면> 같은 표시 문구는 유지합니다. nodeId가 없으면 유일한 label로만 대상을 찾습니다.',
     parameters: {
       type: 'object',
       properties: {
