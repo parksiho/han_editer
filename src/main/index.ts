@@ -460,8 +460,9 @@ function currentSaveState(): { historyId: number; revision: number } | null {
   return { historyId: documentHistoryId, revision: history.revision }
 }
 
-function beginDocumentSave(): DocumentSaveToken {
+async function beginDocumentSave(): Promise<DocumentSaveToken> {
   const currentHistory = requireHwpxHistory()
+  await currentHistory.waitForIdle()
   return captureDocumentSaveToken(documentHistoryId, currentHistory.revision)
 }
 
@@ -542,8 +543,8 @@ async function confirmRewrittenSaveAsOverwrite(targetPath: string): Promise<bool
 }
 
 async function saveCurrentDocument() {
+  const saveToken = await beginDocumentSave()
   const currentHistory = requireHwpxHistory()
-  const saveToken = beginDocumentSave()
   try {
     ensureBackup(currentPath!, backedUp)
     const bytes = await saveHwpxPackage(currentHistory.current)
@@ -568,11 +569,11 @@ async function saveDocumentAs() {
   const overwriteConfirmed = resolved.needsOverwriteConfirm ? await confirmRewrittenSaveAsOverwrite(resolved.targetPath) : false
   if (!shouldWriteSaveAsTarget(resolved.needsOverwriteConfirm, overwriteConfirmed)) return null
   const targetPath = resolved.targetPath
-  const saveToken = beginDocumentSave()
+  const saveToken = await beginDocumentSave()
   dialogSelectedPaths.add(targetPath)
   try {
     ensureBackup(targetPath, backedUp)
-    const bytes = await saveHwpxPackage(currentHistory.current)
+    const bytes = await saveHwpxPackage(requireHwpxHistory().current)
     atomicWriteFile(targetPath, bytes)
     adoptSavedHwpxPath(targetPath, saveToken)
     return savedDocumentResult(targetPath, currentHistory)
@@ -582,9 +583,9 @@ async function saveDocumentAs() {
 }
 
 async function saveDocumentNewVersion() {
+  const saveToken = await beginDocumentSave()
   const currentHistory = requireHwpxHistory()
   const originalPath = currentPath!
-  const saveToken = beginDocumentSave()
   try {
     const bytes = await saveHwpxPackage(currentHistory.current)
     let candidate = nextAvailableVersionPath(originalPath, existsSync)
