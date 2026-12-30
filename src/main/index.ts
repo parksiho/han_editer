@@ -42,7 +42,6 @@ import { listDocumentCellImages } from '../shared/capture/cell-images'
 import { renderNumberedCapture, toPngBytes } from './capture-numbering'
 import type { CaptureMarker } from '../shared/capture/marker-schema'
 import { completeWireframeJson } from '../shared/wireframe/complete'
-import { parseWireframeJson } from '../shared/wireframe/schema'
 import { sampleWireframeDocument } from '../shared/wireframe/sample'
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url))
@@ -895,12 +894,11 @@ ipcMain.handle('wireframe:suggest', async (_e, payload: { projectId?: string }) 
       parts.push(`서식 칸:\n${slots.join('\n')}`)
     }
     if (payload.projectId) parts.push(hub().enabledContext(assertSafeProjectId(payload.projectId)))
-    const raw = await completeWireframeJson(settings, keys as ProviderKeys, parts.filter((part) => part.trim()).join('\n\n'), { chatgptAccessToken })
-    const parsed = parseWireframeJson(raw)
-    if (!parsed.ok) {
-      return { ok: false, error: parsed.error, document: fallback, raw }
+    const result = await completeWireframeJson(settings, keys as ProviderKeys, parts.filter((part) => part.trim()).join('\n\n'), { chatgptAccessToken })
+    if (!result.ok) {
+      return { ok: false, error: result.error, reason: result.reason, document: fallback, raw: result.raw }
     }
-    return { ok: true, document: parsed.document, raw }
+    return { ok: true, document: result.document, raw: result.raw }
   } catch (error) {
     return {
       ok: false,

@@ -1452,15 +1452,7 @@ function resolveMarkedCellParagraph(
   let paras = cellDirectParagraphs(cell)
   if (paras.length === 0) paras = [ensureCellHasParagraph(cell, doc)]
   const marked = paras.find((para) => paragraphHasMark(para, mark))
-  if (marked) {
-    const markerText = mark === 'wireframe-changed' ? '<변경화면>' : '<기존화면>'
-    const marker = paras.find((para) => normalizeLayoutMarker(paragraphDirectText(para)) === markerText)
-    if (marker) {
-      moveParagraphAfter(marked, marker)
-      sessionFor(batch, sectionPath).dirty = true
-    }
-    return marked
-  }
+  if (marked) return marked
 
   if (mark === 'wireframe-existing' || mark === 'wireframe-changed') {
     ensureCellLayoutMarker(batch, sectionPath, cell, '<기존화면>')
@@ -1489,12 +1481,6 @@ function resolveMarkedCellParagraph(
   insertAfter(paras[paras.length - 1], created)
   sessionFor(batch, sectionPath).dirty = true
   return created
-}
-
-function moveParagraphAfter(para: XmlElement, anchor: XmlElement): void {
-  if (para === anchor || anchor.nextSibling === para) return
-  para.parentNode?.removeChild(para)
-  insertAfter(anchor, para)
 }
 
 function placeImageParagraphAfterMarker(

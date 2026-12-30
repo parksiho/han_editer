@@ -2,6 +2,9 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { parseWireframeJson, validateWireframeDocument, wireframeDescriptionMarkers } from '../src/shared/wireframe/schema'
+import { completeWireframeJson } from '../src/shared/wireframe/complete'
+import { DEFAULT_AI_SETTINGS } from '../src/shared/types'
+import { afterEach, vi } from 'vitest'
 import { sampleLoginWireframeDocument, sampleWireframeDocument, SAMPLE_WIREFRAME_DESCRIPTION } from '../src/shared/wireframe/sample'
 import { renderWireframeSvg, WIREFRAME_INPUT_HEIGHT } from '../src/shared/wireframe/svg'
 import { numberedWireframeCards } from '../src/shared/wireframe/schema'
@@ -9,7 +12,8 @@ import { matchMarkersToDescription } from '../src/shared/capture/description-che
 import { createSolidPng } from '../src/shared/capture/png-markers'
 import { loadHwpxPackage } from '../src/shared/hwpx/package'
 import { PatchHistory } from '../src/shared/hwpx/transaction'
-import { ancestor, attr, cellDirectParagraphs, descendants, paragraphDirectText, parseXml } from '../src/shared/hwpx/xml'
+import { ancestor, attr, cellDirectParagraphs, descendants, insertAfter, paragraphDirectText, parseXml } from '../src/shared/hwpx/xml'
+import { serializeXml } from '../src/shared/hwpx/xml'
 
 const fixturePath = join(process.cwd(), 'tests/fixtures/sample-ems-deliverable.hwpx')
 
@@ -67,6 +71,22 @@ function wireframeOp(history: PatchHistory, png: Buffer, role: 'existing' | 'cha
     heightMm: 50,
     wireframe: role
   }
+}
+
+function movePictureAfterNote(history: PatchHistory, note: string): void {
+  const doc = parseXml(history.current.getText('Contents/section0.xml'))
+  const table = descendants(doc, 'tbl').find((tbl) => attr(tbl, 'id') === '9101')
+  const cell = descendants(table!, 'tc').find((tc) => {
+    const addr = descendants(tc, 'cellAddr')[0]
+    return ancestor(tc, 'tbl') === table && addr && attr(addr, 'rowAddr') === '1' && attr(addr, 'colAddr') === '1'
+  })
+  const paras = cellDirectParagraphs(cell!)
+  const pic = paras.find((para) => descendants(para, 'pic').length > 0)
+  const notePara = paras.find((para) => paragraphDirectText(para) === note)
+  if (!pic || !notePara) throw new Error('picture or note missing')
+  pic.parentNode?.removeChild(pic)
+  insertAfter(notePara, pic)
+  history.current.setData('Contents/section0.xml', serializeXml(doc))
 }
 
 function layoutOrder(history: PatchHistory): string[] {
@@ -309,5 +329,109 @@ describe('wireframe schema, svg, and insert', () => {
     expect(svg).toContain('로그인')
     const tallInputs = [...svg.matchAll(/height="([0-9.]+)"/g)].map((match) => Number(match[1])).filter((height) => height > 40 && height < 120)
     expect(tallInputs).toEqual([])
+  })
+
+  it('keeps the existing picture paragraph position when replacing a numbered capture or wireframe', async () => {
+    const history = await loadScreenCardFixture([
+      '&lt;기존화면&gt;',
+      '기존 목록임.',
+      '&lt;변경화면&gt;',
+      '변경 내용: 필터를 추가함.'
+    ])
+    await history.applyTurn([
+      {
+        type: 'insert_image',
+        targetNodeId: layoutTarget(history),
+        imageDataBase64: createSolidPng(20, 12, [1, 1, 1, 255]).toString('base64'),
+        mimeType: 'image/png',
+        numberedCapture: true
+      }
+    ])
+    movePictureAfterNote(history, '기존 목록임.')
+    expect(layoutOrder(history).slice(0, 3)).toEqual(['<기존화면>', '기존 목록임.', '[그림]'])
+    await history.applyTurn([
+      {
+        type: 'insert_image',
+        targetNodeId: layoutTarget(history),
+        imageDataBase64: createSolidPng(20, 12, [2, 2, 2, 255]).toString('base64'),
+        mimeType: 'image/png',
+        numberedCapture: true
+      }
+    ])
+    expect(layoutOrder(history).slice(0, 3)).toEqual(['<기존화면>', '기존 목록임.', '[그림]'])
+
+    const wire = await loadScreenCardFixture([
+      '&lt;기존화면&gt;',
+      '기존 목록임.',
+      '&lt;변경화면&gt;',
+      '변경 내용: 필터를 추가함.'
+    ])
+    await wire.applyTurn([wireframeOp(wire, createSolidPng(20, 12, [3, 3, 3, 255]), 'existing')])
+    movePictureAfterNote(wire, '기존 목록임.')
+    expect(layoutOrder(wire).slice(0, 3)).toEqual(['<기존화면>', '기존 목록임.', '[기존그림]'])
+    await wire.applyTurn([wireframeOp(wire, createSolidPng(20, 12, [4, 4, 4, 255]), 'existing')])
+    expect(layoutOrder(wire).slice(0, 3)).toEqual(['<기존화면>', '기존 목록임.', '[기존그림]'])
+  })
+})
+
+describe('wireframe completion retry', () => {
+  const originalFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    vi.restoreAllMocks()
+  })
+
+  function ollamaSettings() {
+    return { ...DEFAULT_AI_SETTINGS, provider: 'ollama' as const, ollamaBaseUrl: 'http://localhost:11434', ollamaModel: 'sample-model' }
+  }
+
+  it('sends think:false and num_predict, retries once on truncation or empty response, then reports the cause', async () => {
+    const bodies: Array<Record<string, unknown>> = []
+    let calls = 0
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/api/chat')) {
+        calls += 1
+        bodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+        if (calls === 1) {
+          return new Response(JSON.stringify({ message: { content: '{"existing":' }, done: true, done_reason: 'length' }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ message: { content: '' }, done: true, done_reason: 'stop' }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as typeof fetch
+
+    const result = await completeWireframeJson(ollamaSettings(), {}, '대시보드')
+    expect(calls).toBe(2)
+    expect(bodies[0]?.think).toBe(false)
+    expect((bodies[0]?.options as { num_predict?: number } | undefined)?.num_predict).toBeGreaterThanOrEqual(4096)
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.reason).toBe('empty')
+      expect(result.error).toContain('비어')
+      expect(result.attempts).toBe(2)
+    }
+  })
+
+  it('retries a truncated OpenAI response once and reports truncation if it stays cut off', async () => {
+    let calls = 0
+    globalThis.fetch = vi.fn(async () => {
+      calls += 1
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: '{"existing":' }, finish_reason: 'length' }]
+      }), { status: 200 })
+    }) as typeof fetch
+    const result = await completeWireframeJson(
+      { ...DEFAULT_AI_SETTINGS, provider: 'openai', openaiModel: 'gpt-4o-mini' },
+      { openai: 'test-key' },
+      '대시보드'
+    )
+    expect(calls).toBe(2)
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.reason).toBe('truncated')
+      expect(result.error).toContain('잘렸')
+    }
   })
 })
