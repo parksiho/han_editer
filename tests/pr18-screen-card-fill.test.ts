@@ -16,6 +16,7 @@ import { indexHwpxPackage } from '../src/shared/hwpx/indexer'
 import { buildSystemPrompt } from '../src/shared/ai/prompt'
 import { prepareProposalOps } from '../src/shared/ai/proposal-prepare'
 import { isWireframeText, replaceWireframeArt, WIREFRAME_PLACEHOLDER } from '../src/shared/ai/wireframe'
+import { expandFillText, splitFillLines } from '../src/shared/hwpx/cell-fill'
 import { diffText } from '../src/shared/diff/text-diff'
 import type { PatchOp } from '../src/shared/types'
 
@@ -200,6 +201,10 @@ describe('PR18 screen design card fill quality', () => {
     expect(replaceWireframeArt('구간 A─B 사이 값')).toBe('구간 A─B 사이 값')
     expect(isWireframeText('이름 | 값\n---|---\n샘플 | 1')).toBe(false)
     expect(replaceWireframeArt('이름 | 값\n---|---\n샘플 | 1')).toBe('이름 | 값\n---|---\n샘플 | 1')
+    expect(isWireframeText('────────')).toBe(false)
+    expect(replaceWireframeArt('────────')).toBe('────────')
+    expect(isWireframeText('이름 | 값\n샘플 | 1\n다른 | 2')).toBe(false)
+    expect(replaceWireframeArt('이름 | 값\n샘플 | 1\n다른 | 2')).toBe('이름 | 값\n샘플 | 1\n다른 | 2')
   })
 
   it('sanitizes wireframe proposals before preview and apply', async () => {
@@ -247,8 +252,8 @@ describe('PR18 screen design card fill quality', () => {
     const { history } = await loadScreenCardFixture()
     const layout = cellByAddr(history, 1, 1, 1)
     const items = cellByAddr(history, 1, 2, 1)
-    const layoutText = '<기존화면>[확인 필요: 기존 화면 구성]<변경화면>- 사용자 ID 입력란- 비밀번호 입력란'
-    const itemText = '- 로그인 여부를 확인함- 비밀번호 규칙을 적용함'
+    const layoutText = '<기존화면>[확인 필요: 기존 화면 구성]<변경화면>\n- 사용자 ID 입력란\n- 비밀번호 입력란'
+    const itemText = '- 로그인 여부를 확인함\n- 비밀번호 규칙을 적용함'
     const layoutPreview = history.preview([{ type: 'fill_table_cell', nodeId: layout.nodeId, newText: layoutText }])
     const itemPreview = history.preview([{ type: 'fill_table_cell', nodeId: items.nodeId, newText: itemText }])
     expect(layoutPreview[0]?.after).toBe('<기존화면>\n[확인 필요: 기존 화면 구성]\n<변경화면>\n- 사용자 ID 입력란\n- 비밀번호 입력란')
@@ -316,5 +321,64 @@ describe('PR18 screen design card fill quality', () => {
     expect(paras).toHaveLength(24)
     expect(paras.every((para) => descendants(para, 'linesegarray').length === 0)).toBe(true)
     expect(after.text).toBe(preview[0]?.after)
+  })
+
+  it('assigns unique paragraph ids when filling 3 or more lines, including 6 lines', async () => {
+    const { history } = await loadScreenCardFixture()
+    const target = cellByAddr(history, 1, 2, 1)
+    const newText = ['- 첫째 항목임', '- 둘째 항목임', '- 셋째 항목임', '- 넷째 항목임', '- 다섯째 항목임', '- 여섯째 항목임'].join('\n')
+    await history.applyTurn([{ type: 'fill_table_cell', nodeId: target.nodeId, newText }])
+    const filledIds = cellDirectParagraphs(cellElement(history, 2, 1)).map((para) => attr(para, 'id'))
+    expect(filledIds).toHaveLength(6)
+    expect(new Set(filledIds).size).toBe(6)
+    const doc = parseXml(history.current.getText('Contents/section0.xml'))
+    const allIds = descendants(doc, 'p').map((para) => attr(para, 'id')).filter(Boolean)
+    expect(new Set(allIds).size).toBe(allIds.length)
+  })
+
+  it('keeps intentional emphasis and mixed colors unless the whole cell was guide text', async () => {
+    const { pkg, bytes } = await loadScreenCardFixture()
+    pkg.setData(
+      'Contents/header.xml',
+      pkg
+        .getText('Contents/header.xml')
+        .replace(
+          '</hh:charProperties>',
+          '<hh:charPr id="8" height="1000" textColor="#FF0000" shadeColor="none"><hh:bold/><hh:fontRef hangul="1" latin="1" hanja="1" japanese="1" other="1" symbol="1" user="1"/></hh:charPr><hh:charPr id="9" height="1000" textColor="#0000FF" shadeColor="none"><hh:fontRef hangul="1" latin="1" hanja="1" japanese="1" other="1" symbol="1" user="1"/></hh:charPr></hh:charProperties>'
+        )
+    )
+    const doc = parseXml(pkg.getText('Contents/section0.xml'))
+    const table = descendants(doc, 'tbl').find((tbl) => attr(tbl, 'id') === '9101')
+    const mixed = descendants(table!, 'tc').find((tc) => {
+      const addr = descendants(tc, 'cellAddr')[0]
+      return ancestor(tc, 'tbl') === table && addr && attr(addr, 'rowAddr') === '0' && attr(addr, 'colAddr') === '1'
+    })
+    descendants(mixed!, 't')[0].textContent = '기존 파란 값'
+    descendants(mixed!, 'run')[0].setAttribute('charPrIDRef', '9')
+    pkg.setData('Contents/section0.xml', serializeXml(doc))
+    const history = new PatchHistory(pkg, bytes)
+    await history.applyTurn([{ type: 'fill_table_cell', nodeId: cellByAddr(history, 1, 0, 1).nodeId, newText: '수정한 파란 값' }])
+    expect(attr(descendants(cellElement(history, 0, 1), 'run')[0], 'charPrIDRef')).toBe('9')
+
+    const guideDoc = parseXml(history.current.getText('Contents/section0.xml'))
+    const guideTable = descendants(guideDoc, 'tbl').find((tbl) => attr(tbl, 'id') === '9101')
+    const guideCell = descendants(guideTable!, 'tc').find((tc) => {
+      const addr = descendants(tc, 'cellAddr')[0]
+      return ancestor(tc, 'tbl') === guideTable && addr && attr(addr, 'rowAddr') === '2' && attr(addr, 'colAddr') === '1'
+    })
+    descendants(guideCell!, 'run')[0].setAttribute('charPrIDRef', '8')
+    history.current.setData('Contents/section0.xml', serializeXml(guideDoc))
+    const refreshed = new PatchHistory(history.current, bytes)
+    await refreshed.applyTurn([{ type: 'fill_table_cell', nodeId: cellByAddr(refreshed, 1, 2, 1).nodeId, newText: '강조 유지 본문' }])
+    expect(attr(descendants(cellElement(refreshed, 2, 1), 'run')[0], 'charPrIDRef')).toBe('8')
+  })
+
+  it('splits only leading list markers and designated layout markers', () => {
+    expect(splitFillLines('2026-12-30 - 2027-01-05')).toEqual(['2026-12-30 - 2027-01-05'])
+    expect(splitFillLines('10 - 20')).toEqual(['10 - 20'])
+    expect(splitFillLines('a < b > c')).toEqual(['a < b > c'])
+    expect(splitFillLines('  - 앞 공백 항목\n  둘째 줄')).toEqual(['- 앞 공백 항목', '둘째 줄'])
+    expect(expandFillText('<기존화면>내용<변경화면>')).toBe('<기존화면>\n내용\n<변경화면>')
+    expect(splitFillLines('- 첫째\n- 둘째\n- 셋째')).toEqual(['- 첫째', '- 둘째', '- 셋째'])
   })
 })

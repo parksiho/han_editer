@@ -56,6 +56,7 @@ export function isGuideCharPr(style: CharPrStyle | undefined): boolean {
 
 export function isFillGuideCharPr(style: CharPrStyle | undefined): boolean {
   if (!style) return false
+  if (style.bold || style.underline) return false
   if (isGuideCharPr(style)) return true
   const color = (style.textColor || '').toUpperCase()
   return Boolean(color) && color !== '#000000' && color !== 'NONE'

@@ -6,10 +6,15 @@ const BOX_DRAWING_MIN = 0x2500
 const BOX_DRAWING_MAX = 0x257f
 const BLOCK_ELEMENT_MIN = 0x2580
 const BLOCK_ELEMENT_MAX = 0x259f
+const BOX_CORNER_RE = /[┌┐└┘├┤┬┴┼╭╮╰╯]/
 
 export function isBoxDrawingChar(char: string): boolean {
   const code = char.codePointAt(0) ?? 0
   return (code >= BOX_DRAWING_MIN && code <= BOX_DRAWING_MAX) || (code >= BLOCK_ELEMENT_MIN && code <= BLOCK_ELEMENT_MAX)
+}
+
+export function isBoxCornerChar(char: string): boolean {
+  return BOX_CORNER_RE.test(char)
 }
 
 export function countBoxDrawingChars(text: string): number {
@@ -35,12 +40,10 @@ function isMostlyBoxDrawingLine(line: string): boolean {
 export function isWireframeText(text: string): boolean {
   if (!text) return false
   const lines = text.split('\n')
-  const boxLines = lines.filter((line) => countBoxDrawingChars(line) >= 2)
-  if (boxLines.length >= 2) return true
-  const compact = compactLength(text)
-  const boxes = countBoxDrawingChars(text)
-  if (boxes >= 6 && compact > 0 && boxes / compact >= 0.25) return true
-  return lines.some((line) => isMostlyBoxDrawingLine(line))
+  if (lines.length < 2) return false
+  if (![...text].some((char) => isBoxCornerChar(char))) return false
+  const boxLines = lines.filter((line) => countBoxDrawingChars(line) >= 2 || isMostlyBoxDrawingLine(line))
+  return boxLines.length >= 2
 }
 
 function isWireframeArtLine(line: string): boolean {

@@ -1,17 +1,25 @@
 import { paragraphDirectText, sanitizeXmlText } from './xml'
 import type { Element as XmlElement } from '@xmldom/xmldom'
 
-const CELL_LAYOUT_MARKER_RE = /^<[^<>\n]{1,40}>$/
-const INLINE_MARKER_RE = /<[^<>\n]{1,40}>/g
+const LAYOUT_MARKER_RE = /^<\s*(기존화면|변경화면)\s*>$/
+const INLINE_LAYOUT_MARKER_RE = /<\s*(기존화면|변경화면)\s*>/g
+
+export function normalizeLayoutMarker(text: string): string {
+  const match = LAYOUT_MARKER_RE.exec(text.trim())
+  return match ? `<${match[1]}>` : text.trim()
+}
 
 export function isCellLayoutMarker(text: string): boolean {
-  return CELL_LAYOUT_MARKER_RE.test(text.trim())
+  return LAYOUT_MARKER_RE.test(text.trim())
 }
 
 export function expandFillText(text: string): string {
   let next = sanitizeXmlText(text)
-  next = next.replace(INLINE_MARKER_RE, (marker) => `\n${marker}\n`)
-  next = next.replace(/([^\n])(-\s+)/g, '$1\n$2')
+  next = next.replace(INLINE_LAYOUT_MARKER_RE, (marker) => `\n${normalizeLayoutMarker(marker)}\n`)
+  next = next
+    .split('\n')
+    .map((line) => line.replace(/^\s+/, ''))
+    .join('\n')
   return next.replace(/\n{2,}/g, '\n').replace(/^\n+|\n+$/g, '')
 }
 
@@ -29,7 +37,7 @@ function markerBlocks(lines: string[]): { leading: string[]; blocks: Array<{ mar
   let current: { marker: string; content: string[] } | null = null
   for (const line of lines) {
     if (isCellLayoutMarker(line)) {
-      current = { marker: line.trim(), content: [] }
+      current = { marker: normalizeLayoutMarker(line), content: [] }
       blocks.push(current)
       continue
     }
@@ -41,7 +49,7 @@ function markerBlocks(lines: string[]): { leading: string[]; blocks: Array<{ mar
 
 export function planFilledCellLines(existingParagraphTexts: string[], newText: string): string[] {
   const lines = splitFillLines(newText)
-  const markers = existingParagraphTexts.map((text) => text.trim()).filter(isCellLayoutMarker)
+  const markers = existingParagraphTexts.map((text) => normalizeLayoutMarker(text)).filter(isCellLayoutMarker)
   if (markers.length === 0) return lines
 
   const parsed = markerBlocks(lines)
@@ -57,7 +65,7 @@ export function planFilledCellLines(existingParagraphTexts: string[], newText: s
     return planned
   }
 
-  const content = lines.filter((line) => !markers.includes(line.trim()))
+  const content = lines.filter((line) => !markers.includes(normalizeLayoutMarker(line)))
   if (content.length === 1 && content[0] === '') return markers
   const planned: string[] = []
   markers.forEach((marker, index) => {

@@ -48,8 +48,10 @@ import {
   applyCharPrToParagraph,
   applyParaPrToParagraph,
   findBodyCharPrId,
+  isEmphasisCharPr,
   isFillGuideCharPr,
   isGuideCell,
+  isGuideCharPr,
   isGuideParagraph,
   isGuideText,
   paragraphCharPrId,
@@ -1237,24 +1239,27 @@ function applyUpdateParagraph(batch: PatchBatch, target: ResolvedTarget, op: Ext
   return { nodeId: op.nodeId, kind: 'modified', before, after: paragraphDirectText(target.para) }
 }
 
-function applyBodyStyleToFilledParagraph(batch: PatchBatch, para: XmlElement): void {
+function applyBodyStyleToFilledParagraph(batch: PatchBatch, para: XmlElement, previousText: string): void {
+  if (!isGuideText(previousText)) return
   const styles = headerStyles(batch.pkg, batch)
   const bodyId = findBodyCharPrId(styles)
   if (!bodyId) return
   for (const run of directRuns(para)) {
     const style = styles.get(attr(run, 'charPrIDRef'))
-    if (!style || isFillGuideCharPr(style) || (style.textColor && style.textColor !== '#000000' && style.textColor !== 'NONE')) {
+    if (style && (style.bold || style.underline)) continue
+    if (style && isEmphasisCharPr(style) && (style.bold || style.underline)) continue
+    if (!style || isFillGuideCharPr(style) || isGuideCharPr(style)) {
       run.setAttribute('charPrIDRef', bodyId)
     }
   }
 }
 
-function cloneCellParagraph(batch: PatchBatch, source: XmlElement, doc: XmlDocument): XmlElement {
+function cloneCellParagraph(batch: PatchBatch, source: XmlElement, doc: XmlDocument, previousText: string): XmlElement {
   const cloned = source.cloneNode(true)
   if (!isElement(cloned)) throw new PatchError('셀 문단 복제에 실패했습니다.')
   cloned.setAttribute('id', nextParaId(doc))
   stripLineseg(cloned)
-  applyBodyStyleToFilledParagraph(batch, cloned)
+  applyBodyStyleToFilledParagraph(batch, cloned, previousText)
   return cloned
 }
 
@@ -1285,10 +1290,11 @@ function writeFilledCellParagraphs(
       continue
     }
     const reuseIndex = unused.findIndex((para) => !isCellLayoutMarker(paragraphDirectText(para)))
-    const para = reuseIndex >= 0 ? unused.splice(reuseIndex, 1)[0] : cloneCellParagraph(batch, template, doc)
+    const para = reuseIndex >= 0 ? unused.splice(reuseIndex, 1)[0] : cloneCellParagraph(batch, template, doc, previousText)
+    if (!para.parentNode) sub.appendChild(para)
     writeDirectText(para, line)
     normalizeGuideStyles(batch, para, previousText)
-    applyBodyStyleToFilledParagraph(batch, para)
+    applyBodyStyleToFilledParagraph(batch, para, previousText)
     nextParas.push(para)
   }
 
