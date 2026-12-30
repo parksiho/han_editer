@@ -72,7 +72,7 @@ import {
   validateTextStylePatch
 } from './char-style'
 import { ensureAlignedParaPr, ParaStyleError, readParaAlign, validateAlignment } from './para-style'
-import { isCellLayoutMarker, planFilledCellLines, plannedFilledCellText } from './cell-fill'
+import { isCellLayoutMarker, normalizeLayoutMarker, planFilledCellLines, plannedFilledCellText } from './cell-fill'
 import { sanitizePatchOpWireframes } from '../ai/wireframe'
 import type { Document as XmlDocument, Element as XmlElement } from '@xmldom/xmldom'
 
@@ -493,8 +493,17 @@ function clampSize(width: number, height: number, maxWidth: number | null): { wi
   return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) }
 }
 
-function buildPicXml(itemId: string, width: number, height: number, instId: string): string {
-  return `<hp:pic id="${instId}" zOrder="1" numberingType="PICTURE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" href="" groupLevel="0" instid="${instId}" reverse="0"><hp:offset x="0" y="0"/><hp:orgSz width="${width}" height="${height}"/><hp:curSz width="${width}" height="${height}"/><hp:flip horizontal="0" vertical="0"/><hp:rotationInfo angle="0" centerX="${Math.round(width / 2)}" centerY="${Math.round(height / 2)}" rotateimage="1"/><hp:renderingInfo><hc:transMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/><hc:scaMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/><hc:rotMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/></hp:renderingInfo><hp:imgRect><hc:pt0 x="0" y="0"/><hc:pt1 x="${width}" y="0"/><hc:pt2 x="${width}" y="${height}"/><hc:pt3 x="0" y="${height}"/></hp:imgRect><hp:imgClip left="0" right="${width}" top="0" bottom="${height}"/><hp:inMargin left="0" right="0" top="0" bottom="0"/><hp:imgDim dimwidth="${width}" dimheight="${height}"/><hc:img binaryItemIDRef="${itemId}" bright="0" contrast="0" effect="REAL_PIC" alpha="0"/><hp:sz width="${width}" widthRelTo="ABSOLUTE" height="${height}" heightRelTo="ABSOLUTE" protect="0"/><hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="PARA" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/><hp:outMargin left="0" right="0" top="0" bottom="0"/></hp:pic>`
+const NUMBERED_CAPTURE_MARK = 'numbered'
+const NUMBERED_CAPTURE_COMMENT = 'han-editer:numbered'
+
+function numberedCaptureComment(existing = ''): string {
+  const kept = existing.replaceAll(NUMBERED_CAPTURE_COMMENT, '').replace(/\s+/g, ' ').trim()
+  return kept ? `${kept} ${NUMBERED_CAPTURE_COMMENT}` : NUMBERED_CAPTURE_COMMENT
+}
+
+function buildPicXml(itemId: string, width: number, height: number, instId: string, numberedCapture = false, shapeComment = ''): string {
+  const comment = numberedCapture ? `<hp:shapeComment>${escapeXml(numberedCaptureComment(shapeComment))}</hp:shapeComment>` : ''
+  return `<hp:pic id="${instId}" zOrder="1" numberingType="PICTURE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" href="" groupLevel="0" instid="${instId}" reverse="0"><hp:offset x="0" y="0"/><hp:orgSz width="${width}" height="${height}"/><hp:curSz width="${width}" height="${height}"/><hp:flip horizontal="0" vertical="0"/><hp:rotationInfo angle="0" centerX="${Math.round(width / 2)}" centerY="${Math.round(height / 2)}" rotateimage="1"/><hp:renderingInfo><hc:transMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/><hc:scaMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/><hc:rotMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/></hp:renderingInfo><hp:imgRect><hc:pt0 x="0" y="0"/><hc:pt1 x="${width}" y="0"/><hc:pt2 x="${width}" y="${height}"/><hc:pt3 x="0" y="${height}"/></hp:imgRect><hp:imgClip left="0" right="${width}" top="0" bottom="${height}"/><hp:inMargin left="0" right="0" top="0" bottom="0"/><hp:imgDim dimwidth="${width}" dimheight="${height}"/><hc:img binaryItemIDRef="${itemId}" bright="0" contrast="0" effect="REAL_PIC" alpha="0"/><hp:sz width="${width}" widthRelTo="ABSOLUTE" height="${height}" heightRelTo="ABSOLUTE" protect="0"/><hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="PARA" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/><hp:outMargin left="0" right="0" top="0" bottom="0"/>${comment}</hp:pic>`
 }
 
 function registerManifestItem(hpf: string, itemId: string, href: string, mime: string): string {
@@ -1289,7 +1298,9 @@ function writeFilledCellParagraphs(
       nextParas.push(marker)
       continue
     }
-    const reuseIndex = unused.findIndex((para) => !isCellLayoutMarker(paragraphDirectText(para)))
+    const reuseIndex = unused.findIndex(
+      (para) => !isCellLayoutMarker(paragraphDirectText(para)) && !paragraphHasPicture(para)
+    )
     const para = reuseIndex >= 0 ? unused.splice(reuseIndex, 1)[0] : cloneCellParagraph(batch, template, doc, previousText)
     if (!para.parentNode) sub.appendChild(para)
     writeDirectText(para, line)
@@ -1298,12 +1309,174 @@ function writeFilledCellParagraphs(
     nextParas.push(para)
   }
 
+  const pictureParas = unused.filter((para) => paragraphHasPicture(para))
+  for (const picPara of pictureParas) {
+    const index = unused.indexOf(picPara)
+    if (index >= 0) unused.splice(index, 1)
+  }
+  const existingMarkerIndex = nextParas.findIndex(
+    (para) => normalizeLayoutMarker(paragraphDirectText(para)) === '<기존화면>'
+  )
+  if (pictureParas.length > 0) {
+    const insertAt = existingMarkerIndex >= 0 ? existingMarkerIndex + 1 : nextParas.length
+    nextParas.splice(insertAt, 0, ...pictureParas)
+  }
+
   for (const para of nextParas) sub.appendChild(para)
   for (const extra of unused) {
     clearParagraphText(extra)
     extra.parentNode?.removeChild(extra)
   }
   if (cellDirectParagraphs(cell).length === 0) ensureCellHasParagraph(cell, doc)
+}
+
+function paragraphHasPicture(para: XmlElement): boolean {
+  return descendants(para, 'pic').some((pic) => ancestor(pic, 'p') === para)
+}
+
+function createEmptyCellParagraph(template: XmlElement, doc: XmlDocument): XmlElement {
+  const para = doc.createElement('hp:p')
+  para.setAttribute('id', nextParaId(doc))
+  para.setAttribute('paraPrIDRef', attr(template, 'paraPrIDRef', '0'))
+  para.setAttribute('styleIDRef', attr(template, 'styleIDRef', '0'))
+  para.setAttribute('pageBreak', '0')
+  para.setAttribute('columnBreak', '0')
+  para.setAttribute('merged', '0')
+  const run = doc.createElement('hp:run')
+  const sourceRun = directRuns(template)[0]
+  run.setAttribute('charPrIDRef', sourceRun ? attr(sourceRun, 'charPrIDRef', '0') : '0')
+  run.appendChild(doc.createElement('hp:t'))
+  para.appendChild(run)
+  return para
+}
+
+function pictureShapeComment(pic: XmlElement): string {
+  return childElements(pic, 'shapeComment')[0]?.textContent ?? ''
+}
+
+function isNumberedCapturePic(pic: XmlElement): boolean {
+  if (attr(pic, 'hanEditerCapture') === NUMBERED_CAPTURE_MARK) return true
+  return pictureShapeComment(pic).includes(NUMBERED_CAPTURE_COMMENT)
+}
+
+function numberedCapturePics(para: XmlElement): XmlElement[] {
+  return descendants(para, 'pic').filter((pic) => ancestor(pic, 'p') === para && isNumberedCapturePic(pic))
+}
+
+function paragraphHasNumberedCapture(para: XmlElement): boolean {
+  return numberedCapturePics(para).length > 0
+}
+
+function paragraphIsFreeForImage(para: XmlElement): boolean {
+  return paragraphDirectText(para).trim() === '' && !paragraphHasPicture(para)
+}
+
+function resolveImageTargetParagraph(batch: PatchBatch, target: ResolvedTarget, numberedCapture: boolean): XmlElement {
+  if (!target.cell) {
+    if (!target.para) throw new PatchError('이미지 대상 문단을 찾을 수 없습니다.')
+    if (!numberedCapture && (paragraphHasPicture(target.para) || paragraphDirectText(target.para).trim() !== '')) {
+      const doc = target.para.ownerDocument
+      if (!doc) throw new PatchError('문단 문서를 확인할 수 없습니다.')
+      const created = createEmptyCellParagraph(target.para, doc)
+      insertAfter(target.para, created)
+      sessionFor(batch, target.sectionPath).dirty = true
+      return created
+    }
+    if (numberedCapture && paragraphHasNumberedCapture(target.para)) return target.para
+    if (numberedCapture && (paragraphHasPicture(target.para) || paragraphDirectText(target.para).trim() !== '')) {
+      const doc = target.para.ownerDocument
+      if (!doc) throw new PatchError('문단 문서를 확인할 수 없습니다.')
+      const created = createEmptyCellParagraph(target.para, doc)
+      insertAfter(target.para, created)
+      sessionFor(batch, target.sectionPath).dirty = true
+      return created
+    }
+    return target.para
+  }
+  const cell = target.cell
+  const doc = cell.ownerDocument
+  if (!doc) throw new PatchError('셀 문서를 확인할 수 없습니다.')
+  const paras = cellDirectParagraphs(cell)
+  if (paras.length === 0) return ensureCellHasParagraph(cell, doc)
+  if (numberedCapture) {
+    const marked = paras.find((para) => paragraphHasNumberedCapture(para))
+    if (marked) return marked
+  }
+  const existingIndex = paras.findIndex((para) => normalizeLayoutMarker(paragraphDirectText(para)) === '<기존화면>')
+  if (existingIndex < 0) {
+    const free = paras.find((para) => paragraphIsFreeForImage(para))
+    if (free) return free
+    const created = createEmptyCellParagraph(paras[0], doc)
+    insertAfter(paras[paras.length - 1], created)
+    sessionFor(batch, target.sectionPath).dirty = true
+    return created
+  }
+  const changedIndex = paras.findIndex((para) => normalizeLayoutMarker(paragraphDirectText(para)) === '<변경화면>')
+  const slotEnd = changedIndex >= 0 ? changedIndex : paras.length
+  const free = paras.slice(existingIndex + 1, slotEnd).find((para) => paragraphIsFreeForImage(para))
+  if (free) return free
+  const anchor = changedIndex > existingIndex ? paras[changedIndex - 1] : paras[paras.length - 1]
+  const created = createEmptyCellParagraph(paras[existingIndex], doc)
+  insertAfter(anchor && anchor !== paras[changedIndex] ? anchor : paras[existingIndex], created)
+  sessionFor(batch, target.sectionPath).dirty = true
+  return created
+}
+
+function paragraphPictureIds(para: XmlElement): string[] {
+  return descendants(para, 'img')
+    .filter((img) => ancestor(img, 'p') === para)
+    .map((img) => attr(img, 'binaryItemIDRef'))
+    .filter(Boolean)
+}
+
+function isPackageXmlName(name: string): boolean {
+  return /\.(xml|hpf|rdf)$/i.test(name)
+}
+
+function packageXmlText(batch: PatchBatch, name: string): string {
+  if (batch.pkg.sectionPaths().includes(name)) return liveSectionXml(batch, name)
+  if (name === 'Contents/header.xml') return liveHeaderXml(batch)
+  return batch.pkg.getText(name)
+}
+
+function countBinaryRefs(batch: PatchBatch, itemId: string): number {
+  let count = 0
+  for (const name of batch.pkg.listNames()) {
+    const entry = batch.pkg.get(name)
+    if (!entry || entry.directory || !isPackageXmlName(name)) continue
+    const xml = packageXmlText(batch, name)
+    for (const match of xml.matchAll(/binaryItemIDRef="([^"]+)"/g)) {
+      if (match[1] === itemId) count += 1
+    }
+  }
+  return count
+}
+
+function manifestHref(hpf: string, itemId: string): string | null {
+  const item = new RegExp(`<opf:item\\b[^>]*\\bid="${itemId}"[^>]*>`).exec(hpf)?.[0]
+  if (!item) return null
+  return /\bhref="([^"]+)"/.exec(item)?.[1] ?? null
+}
+
+function removeUnusedBinary(batch: PatchBatch, itemId: string): void {
+  if (!itemId || countBinaryRefs(batch, itemId) > 0) return
+  const hpf = batch.pkg.getText('Contents/content.hpf')
+  const href = manifestHref(hpf, itemId)
+  const nextHpf = hpf.replace(new RegExp(`<opf:item\\b[^>]*\\bid="${itemId}"[^>]*/>`), '')
+  if (nextHpf !== hpf) batch.pkg.setData('Contents/content.hpf', nextHpf)
+  if (href) batch.pkg.remove(href)
+}
+
+function removeNumberedCapturePictures(para: XmlElement): { ids: string[]; comment: string } {
+  const pics = numberedCapturePics(para)
+  const comment = pics.map((pic) => pictureShapeComment(pic)).find((text) => text.trim()) ?? ''
+  const ids = pics.flatMap((pic) =>
+    descendants(pic, 'img')
+      .map((img) => attr(img, 'binaryItemIDRef'))
+      .filter(Boolean)
+  )
+  for (const pic of pics) pic.parentNode?.removeChild(pic)
+  return { ids, comment }
 }
 
 function cellParagraphLines(cell: XmlElement): string[] {
@@ -1574,7 +1747,7 @@ function applyDeleteParagraph(target: ResolvedTarget, op: Extract<PatchOp, { typ
 }
 
 function applyInsertImage(batch: PatchBatch, target: ResolvedTarget, op: Extract<PatchOp, { type: 'insert_image' }>): DocumentChange {
-  const para = target.cell ? cellDirectParagraphs(target.cell)[0] : target.para
+  const para = resolveImageTargetParagraph(batch, target, Boolean(op.numberedCapture))
   if (!para) throw new PatchError('이미지 대상 문단을 찾을 수 없습니다.')
 
   const ext = mimeToExt(op.mimeType)
@@ -1591,17 +1764,19 @@ function applyInsertImage(batch: PatchBatch, target: ResolvedTarget, op: Extract
     height: mmToHwp(op.heightMm ?? 20)
   }
   const size = clampSize(requested.width, requested.height, target.cell ? cellAvailableWidth(target.cell) : null)
+  const run = directRuns(para)[0]
+  if (!run) throw new PatchError('이미지 대상 문단에 hp:run이 없습니다.')
+  const replaced = op.numberedCapture && paragraphHasNumberedCapture(para) ? removeNumberedCapturePictures(para) : { ids: [], comment: '' }
   const picHolder = parseXml(
-    `<root xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core">${buildPicXml(itemId, size.width, size.height, instId)}</root>`
+    `<root xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core">${buildPicXml(itemId, size.width, size.height, instId, Boolean(op.numberedCapture), replaced.comment)}</root>`
   )
   const pic = picHolder.documentElement?.firstChild
   if (!isElement(pic)) throw new PatchError('hp:pic 생성에 실패했습니다.')
-  const run = directRuns(para)[0]
-  if (!run) throw new PatchError('이미지 대상 문단에 hp:run이 없습니다.')
   run.appendChild(pic)
+  for (const oldId of replaced.ids) removeUnusedBinary(batch, oldId)
   if (op.caption) {
     const t = childElements(run, 't')[0]
-    if (t) t.textContent = `${t.textContent ?? ''}${sanitizeXmlText(op.caption).replaceAll('\n', ' ')}`
+    if (t && !(t.textContent ?? '').trim()) t.textContent = sanitizeXmlText(op.caption).replaceAll('\n', ' ')
   }
   stripLineseg(para)
   return { nodeId: op.targetNodeId, kind: 'modified', before: '', after: op.caption ?? fileName }

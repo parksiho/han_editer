@@ -14,5 +14,6 @@
     "baseUrl": ".",
     "types": ["vite/client"]
   },
-  "include": ["src/renderer/**/*.ts", "src/renderer/**/*.tsx", "src/shared/**/*.ts", "src/preload/index.ts"]
+  "include": ["src/renderer/**/*.ts", "src/renderer/**/*.tsx", "src/shared/**/*.ts", "src/preload/index.ts"],
+  "exclude": ["src/shared/capture/png-markers.ts", "src/shared/capture/cell-images.ts"]
 }

@@ -115,3 +115,15 @@ label.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; 
   background: #eef4ff; color: #17324d; border-radius: 8px; padding: 6px 10px; font-size: 13px;
 }
 .chatgpt-plan-row button { border: 0; background: transparent; color: #1f4e79; font-weight: 700; }
+.capture-modal { width: min(920px, 96vw); max-height: 92vh; overflow: auto; }
+.capture-preview { display: flex; justify-content: flex-start; max-width: 100%; }
+.capture-preview-stage { position: relative; display: inline-block; width: fit-content; max-width: 100%; background: #111; line-height: 0; }
+.capture-preview-stage img { display: block; max-width: 100%; max-height: 56vh; width: auto; height: auto; }
+.capture-marker {
+  position: absolute; transform: translate(-50%, -50%);
+  width: 28px; height: 28px; border-radius: 50%; border: 0;
+  background: #dc2626; color: white; font-weight: 700; padding: 0;
+}
+.capture-marker.selected { outline: 2px solid #fff; }
+.capture-marker-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
+.capture-mismatch { background: #fde8e6; color: #8a1c13; border-radius: 8px; padding: 8px 10px; font-size: 13px; }

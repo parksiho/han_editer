@@ -35,6 +35,9 @@ import {
   type DirectEditTarget
 } from '../../shared/hwpx/direct-edit'
 import { REFERENCE_FILE_FORMAT_HINT } from '../../shared/refs/allowed-formats'
+import { CaptureNumberingModal, type CaptureNumberingSession } from './CaptureNumbering'
+import { defaultLayoutTargetNodeId, descriptionTextForLayoutCell } from '../../shared/capture/cell-layout'
+import type { CaptureMarker } from '../../shared/capture/marker-schema'
 import {
   appendAssistantText,
   assistantBubbleText,
@@ -142,6 +145,9 @@ export default function App() {
   const [status, setStatus] = useState('문서를 열어 주세요.')
   const [errorBanner, setErrorBanner] = useState('')
   const [targetNodeId, setTargetNodeId] = useState('')
+  const [cellImages, setCellImages] = useState<Array<{ cellNodeId: string; labelText: string; name: string; mimeType: string; base64: string }>>([])
+  const [numbering, setNumbering] = useState<CaptureNumberingSession | null>(null)
+  const [numberingBusy, setNumberingBusy] = useState(false)
   const [currentBytes, setCurrentBytes] = useState('')
   const [inlineEdit, setInlineEdit] = useState<InlineEditState | null>(null)
   const [templates, setTemplates] = useState<PromptTemplate[]>([])
@@ -417,6 +423,8 @@ export default function App() {
       setErrorBanner('')
       setStatus(opened.hwpNotice ?? `${opened.fileName} 을 열었습니다.`)
       await refreshViewer(opened.bytesBase64)
+      if (opened.kind === 'hwpx') setCellImages(await window.hanEditor.listDocumentCellImages())
+      else setCellImages([])
     } catch (error) {
       showError(error, '문서를 열지 못했습니다.')
     }
@@ -930,6 +938,98 @@ export default function App() {
     await refreshViewer(res.bytesBase64, true)
     syncDiff([...(changes ?? []), ...res.changes], true)
     setStatus(`${image.name} 이미지를 ${nodeId} 에 삽입했습니다.`)
+    setCellImages(await window.hanEditor.listDocumentCellImages())
+  }
+
+  async function refreshCellImages() {
+    if (!doc || doc.kind !== 'hwpx') {
+      setCellImages([])
+      return
+    }
+    setCellImages(await window.hanEditor.listDocumentCellImages())
+  }
+
+  async function startCaptureNumbering(input: { label: string; base64: string; mimeType: string; preferredCellId?: string }) {
+    if (!index || !doc || doc.kind !== 'hwpx') {
+      setStatus('번호 표시를 하려면 편집 가능한 .hwpx 문서를 먼저 여십시오.')
+      return
+    }
+    const target = defaultLayoutTargetNodeId(index, input.preferredCellId || targetNodeId)
+    if (typeof target !== 'string') {
+      setStatus(target.error)
+      return
+    }
+    setNumberingBusy(true)
+    try {
+      const preview = await window.hanEditor.previewCapturePng({ base64: input.base64, mimeType: input.mimeType })
+      const support = await window.hanEditor.captureVisionSupport()
+      let markers: CaptureMarker[] = []
+      let notice = support.reason
+      if (support.supported) {
+        const suggested = await window.hanEditor.suggestCaptureMarkers({ base64: preview.base64, mimeType: 'image/png' })
+        if (suggested.ok) {
+          markers = suggested.markers
+          notice = '비전 모델이 번호 위치를 제안했습니다. HTML/스크립트는 실행하지 않고 마커 데이터만 사용합니다.'
+        } else {
+          notice = `${suggested.error} 미리보기에서 직접 마커를 찍을 수 있습니다.`
+        }
+      }
+      setNumbering({
+        sourceLabel: input.label,
+        previewBase64: preview.base64,
+        originalBase64: input.base64,
+        mimeType: input.mimeType,
+        targetNodeId: target,
+        descriptionText: descriptionTextForLayoutCell(index, target),
+        vision: support.supported,
+        visionConfirmed: support.confirmed,
+        notice,
+        markers
+      })
+    } catch (error) {
+      showError(error, '번호 표시 미리보기를 열지 못했습니다.')
+    } finally {
+      setNumberingBusy(false)
+    }
+  }
+
+  async function confirmCaptureNumbering() {
+    if (!numbering || !index) return
+    setNumberingBusy(true)
+    try {
+      const rendered = await window.hanEditor.renderNumberedCapture({
+        base64: numbering.originalBase64,
+        mimeType: numbering.mimeType,
+        markers: numbering.markers
+      })
+      const res = await window.hanEditor.applyOps([
+        {
+          type: 'insert_image',
+          targetNodeId: numbering.targetNodeId,
+          imageDataBase64: rendered.base64,
+          mimeType: 'image/png',
+          widthMm: rendered.widthMm,
+          heightMm: rendered.heightMm,
+          numberedCapture: true
+        }
+      ])
+      indexRef.current = res.index
+      setIndex(res.index)
+      setUndoCount(res.undoCount)
+      setRedoCount(res.redoCount)
+      setDirty(true)
+      bumpDocumentRevision()
+      if (proposal || streaming) invalidateStaleAi(streaming ? 'stream' : 'edit')
+      await refreshViewer(res.bytesBase64, true)
+      syncDiff([...(changes ?? []), ...res.changes], true)
+      await refreshCellImages()
+      setNumbering(null)
+      setStatus(`번호 표시 이미지를 ${numbering.targetNodeId} 칸에 넣었습니다. 원본 캡처는 그대로 두었습니다.`)
+    } catch (error) {
+      showError(error, '번호 표시 이미지를 넣지 못했습니다.')
+    } finally {
+      setNumberingBusy(false)
+    }
   }
 
   const highlights = useMemo(() => {
@@ -1122,13 +1222,28 @@ export default function App() {
               )}
               <div className="gallery">
                 {(project?.images ?? []).map((img) => (
-                  <button key={img.id} className="card" onClick={() => void insertImage(img.id)}>
+                  <div key={img.id} className="card">
                     <div className="muted">{img.name}</div>
                     <div className="muted">{img.mimeType}{img.byteSize != null ? ` · ${img.byteSize} bytes` : ''}</div>
                     {img.source === 'hwpx-bindata' && <div className="muted">이전 제출본 BinData</div>}
-                  </button>
+                    <div className="row">
+                      <button onClick={() => void insertImage(img.id)}>원본 넣기</button>
+                      <button onClick={() => void window.hanEditor.readProjectImage(project!.id, img.id).then((image) => startCaptureNumbering({ label: image.name, base64: image.base64, mimeType: image.mimeType }))}>번호 표시</button>
+                    </div>
+                  </div>
                 ))}
               </div>
+              {cellImages.length > 0 && (
+                <div className="card">
+                  <strong>표 칸 이미지</strong>
+                  {cellImages.map((img) => (
+                    <div key={`${img.cellNodeId}-${img.name}`} className="row">
+                      <span className="muted">{img.labelText} ({img.cellNodeId})</span>
+                      <button onClick={() => void startCaptureNumbering({ label: img.name, base64: img.base64, mimeType: img.mimeType, preferredCellId: img.cellNodeId })}>번호 표시</button>
+                    </div>
+                  ))}
+                </div>
+              )}
               {index && (
                 <div className="card">
                   <strong>서식 슬롯</strong>
@@ -1508,6 +1623,15 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+      {numbering && (
+        <CaptureNumberingModal
+          session={numbering}
+          busy={numberingBusy}
+          onChange={(markers) => setNumbering({ ...numbering, markers })}
+          onCancel={() => setNumbering(null)}
+          onConfirm={() => void confirmCaptureNumbering()}
+        />
       )}
       {permOpen && (
         <div className="modal-backdrop">

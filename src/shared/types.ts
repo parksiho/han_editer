@@ -55,6 +55,7 @@ export interface InsertImageOp {
   widthMm?: number
   heightMm?: number
   caption?: string
+  numberedCapture?: boolean
 }
 
 export interface AppendTableRowOp {

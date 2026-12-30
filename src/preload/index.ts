@@ -41,6 +41,12 @@ const api = {
   addProjectImage: (projectId: string, payload: { base64: string; mimeType: string; name: string; source: 'capture' | 'upload' | 'clipboard' }) =>
     ipcRenderer.invoke('projects:addImage', projectId, payload),
   readProjectImage: (projectId: string, imageId: string) => ipcRenderer.invoke('projects:readImage', projectId, imageId),
+  listDocumentCellImages: () => ipcRenderer.invoke('document:listCellImages'),
+  captureVisionSupport: () => ipcRenderer.invoke('capture:visionSupport'),
+  suggestCaptureMarkers: (payload: { base64: string; mimeType: string }) => ipcRenderer.invoke('capture:suggestMarkers', payload),
+  renderNumberedCapture: (payload: { base64: string; mimeType: string; markers: Array<{ n: number; x: number; y: number; name: string }> }) =>
+    ipcRenderer.invoke('capture:renderNumbered', payload),
+  previewCapturePng: (payload: { base64: string; mimeType: string }) => ipcRenderer.invoke('capture:previewPng', payload),
   capturePermission: () => ipcRenderer.invoke('capture:permission'),
   openCaptureSettings: () => ipcRenderer.invoke('capture:openSettings'),
   captureScreen: () => ipcRenderer.invoke('capture:screen'),
