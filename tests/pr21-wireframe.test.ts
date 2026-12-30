@@ -2,11 +2,12 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { parseWireframeJson, validateWireframeDocument, wireframeDescriptionMarkers } from '../src/shared/wireframe/schema'
-import { completeWireframeJson } from '../src/shared/wireframe/complete'
+import { completeWireframeJson, sanitizeWireframeValidationFeedback, WIREFRAME_MAX_ATTEMPTS, WIREFRAME_VALIDATION_FEEDBACK_MAX } from '../src/shared/wireframe/complete'
 import { DEFAULT_AI_SETTINGS } from '../src/shared/types'
 import { afterEach, vi } from 'vitest'
 import { sampleLoginWireframeDocument, sampleWireframeDocument, SAMPLE_WIREFRAME_DESCRIPTION } from '../src/shared/wireframe/sample'
-import { renderWireframeSvg, WIREFRAME_INPUT_HEIGHT } from '../src/shared/wireframe/svg'
+import { layoutWireframeCards, renderWireframeSvg, WIREFRAME_INPUT_HEIGHT } from '../src/shared/wireframe/svg'
+import type { WireframeScreen } from '../src/shared/wireframe/schema'
 import { numberedWireframeCards } from '../src/shared/wireframe/schema'
 import { matchMarkersToDescription } from '../src/shared/capture/description-check'
 import { createSolidPng } from '../src/shared/capture/png-markers'
@@ -372,6 +373,110 @@ describe('wireframe schema, svg, and insert', () => {
     await wire.applyTurn([wireframeOp(wire, createSolidPng(20, 12, [4, 4, 4, 255]), 'existing')])
     expect(layoutOrder(wire).slice(0, 3)).toEqual(['<기존화면>', '기존 목록임.', '[기존그림]'])
   })
+
+  it('keeps query fields and the search button inside the card, wrapping when fields shrink below the minimum width', () => {
+    const screen: WireframeScreen = {
+      title: '조회',
+      sidebar: { logo: '로고', userName: '사용자명', items: ['대시보드'], selected: 0 },
+      topBar: { temperature: true, humidity: true, time: true, alarm: '알람 0' },
+      grid: { cols: 6, rows: 4 },
+      cards: [
+        { type: 'query', n: 1, title: '조회조건', col: 0, row: 0, colSpan: 2, rowSpan: 1, items: ['기간', '설비명', '상태', '담당자', '지역', '유형'] },
+        { type: 'table', n: 2, title: '결과', col: 0, row: 1, colSpan: 6, rowSpan: 3, headers: ['항목', '상태'], rows: [['값', '정상']] }
+      ]
+    }
+    const svg = renderWireframeSvg(screen)
+    const boxes = layoutWireframeCards(screen)
+    const queryBox = boxes[0]
+    expect(svg).toContain('조회')
+    const rects = [...svg.matchAll(/<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"/g)].map((match) => ({
+      x: Number(match[1]),
+      y: Number(match[2]),
+      w: Number(match[3]),
+      h: Number(match[4])
+    }))
+    const insideQuery = rects.filter((item) => item.x >= queryBox.x - 0.5 && item.y >= queryBox.y - 0.5 && item.x < queryBox.x + queryBox.w && item.y < queryBox.y + queryBox.h)
+    expect(insideQuery.length).toBeGreaterThan(3)
+    for (const item of insideQuery) {
+      expect(item.x).toBeGreaterThanOrEqual(queryBox.x - 0.5)
+      expect(item.y).toBeGreaterThanOrEqual(queryBox.y - 0.5)
+      expect(item.x + item.w).toBeLessThanOrEqual(queryBox.x + queryBox.w + 0.5)
+      expect(item.y + item.h).toBeLessThanOrEqual(queryBox.y + queryBox.h + 0.5)
+    }
+    const inputYs = insideQuery.filter((item) => item.h <= 20 && item.h >= 12).map((item) => item.y)
+    expect(new Set(inputYs).size).toBeGreaterThan(1)
+    const texts = [...svg.matchAll(/<text x="([^"]+)" y="([^"]+)"[^>]*>([^<]*)<\/text>/g)].map((match) => ({
+      x: Number(match[1]),
+      y: Number(match[2]),
+      text: match[3]
+    }))
+    const queryTexts = texts.filter((item) => item.x >= queryBox.x - 0.5 && item.y >= queryBox.y - 0.5 && item.x <= queryBox.x + queryBox.w + 0.5 && item.y <= queryBox.y + queryBox.h + 0.5)
+    expect(queryTexts.some((item) => item.text === '조회')).toBe(true)
+    for (const item of queryTexts) {
+      expect(item.x).toBeGreaterThanOrEqual(queryBox.x - 0.5)
+      expect(item.x).toBeLessThanOrEqual(queryBox.x + queryBox.w + 0.5)
+      expect(item.y).toBeGreaterThanOrEqual(queryBox.y - 0.5)
+      expect(item.y).toBeLessThanOrEqual(queryBox.y + queryBox.h + 0.5)
+    }
+  })
+
+  it('keeps form fields and labels inside the card bounds', () => {
+    const login = sampleLoginWireframeDocument().changed
+    const loginSvg = renderWireframeSvg(login)
+    const loginBox = layoutWireframeCards(login)[0]
+    const loginRects = [...loginSvg.matchAll(/<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"/g)].map((match) => ({
+      x: Number(match[1]),
+      y: Number(match[2]),
+      w: Number(match[3]),
+      h: Number(match[4])
+    }))
+    for (const item of loginRects.filter((rect) => rect.w < 900 && rect.h < 600)) {
+      if (item.y + item.h < loginBox.y - 1) continue
+      expect(item.x).toBeGreaterThanOrEqual(loginBox.x - 0.5)
+      expect(item.y).toBeGreaterThanOrEqual(loginBox.y - 0.5)
+      expect(item.x + item.w).toBeLessThanOrEqual(loginBox.x + loginBox.w + 0.5)
+      expect(item.y + item.h).toBeLessThanOrEqual(loginBox.y + loginBox.h + 0.5)
+    }
+
+    const formScreen: WireframeScreen = {
+      title: '입력',
+      sidebar: { logo: '로고', userName: '사용자명', items: ['메뉴'], selected: 0 },
+      grid: { cols: 3, rows: 2 },
+      cards: [
+        {
+          type: 'form',
+          title: '아주 긴 폼 패널 제목입니다',
+          col: 0,
+          row: 0,
+          colSpan: 1,
+          rowSpan: 2,
+          fields: [
+            { type: 'input', n: 1, label: '아주아주 긴 입력 라벨입니다' },
+            { type: 'select', n: 2, label: '상태 선택', items: ['전체'] },
+            { type: 'checkbox', label: '저장', items: ['아주 긴 체크박스 항목 이름'] },
+            { type: 'button', n: 3, label: '저장하기버튼' }
+          ]
+        },
+        { type: 'input', title: '검색어입력칸라벨', col: 1, row: 0, colSpan: 1, rowSpan: 1 }
+      ]
+    }
+    const formSvg = renderWireframeSvg(formScreen)
+    const formBoxes = layoutWireframeCards(formScreen)
+    const formRects = [...formSvg.matchAll(/<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"/g)].map((match) => ({
+      x: Number(match[1]),
+      y: Number(match[2]),
+      w: Number(match[3]),
+      h: Number(match[4])
+    }))
+    for (const box of formBoxes) {
+      const owned = formRects.filter((item) => item.x >= box.x - 0.5 && item.y >= box.y - 0.5 && item.x < box.x + box.w && item.y < box.y + box.h)
+      expect(owned.length).toBeGreaterThan(1)
+      for (const item of owned) {
+        expect(item.x + item.w).toBeLessThanOrEqual(box.x + box.w + 0.5)
+        expect(item.y + item.h).toBeLessThanOrEqual(box.y + box.h + 0.5)
+      }
+    }
+  })
 })
 
 describe('wireframe completion retry', () => {
@@ -433,5 +538,63 @@ describe('wireframe completion retry', () => {
       expect(result.reason).toBe('truncated')
       expect(result.error).toContain('잘렸')
     }
+  })
+
+  it('retries once after validation failure with a short sanitized error and does not echo the model response', async () => {
+    const bodies: Array<Record<string, unknown>> = []
+    const invalidRaw = '{"existing":{"title":"UNIQUE_RAW_MARKER_XYZ"},"changed":{}}'
+    let calls = 0
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = String(input)
+      if (!url.endsWith('/api/chat')) return new Response('{}', { status: 404 })
+      calls += 1
+      bodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      if (calls === 1) {
+        return new Response(JSON.stringify({ message: { content: invalidRaw }, done: true, done_reason: 'stop' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ message: { content: JSON.stringify(sampleWireframeDocument()) }, done: true, done_reason: 'stop' }), { status: 200 })
+    }) as typeof fetch
+
+    const result = await completeWireframeJson(ollamaSettings(), {}, '대시보드')
+    expect(calls).toBe(2)
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.validationRetry).toBe(true)
+      expect(result.attempts).toBe(2)
+    }
+    const retryMessages = bodies[1]?.messages as Array<{ role: string; content: string }>
+    const retryUser = retryMessages.find((message) => message.role === 'user')?.content ?? ''
+    expect(retryUser).toContain('검증 오류:')
+    expect(retryUser).not.toContain('UNIQUE_RAW_MARKER_XYZ')
+    expect(retryUser.length).toBeLessThan(invalidRaw.length + 800)
+  })
+
+  it('retries validation at most once and never exceeds the total attempt cap', async () => {
+    let calls = 0
+    globalThis.fetch = vi.fn(async (input) => {
+      if (!String(input).endsWith('/api/chat')) return new Response('{}', { status: 404 })
+      calls += 1
+      if (calls === 1) {
+        return new Response(JSON.stringify({ message: { content: '{"existing":' }, done: true, done_reason: 'length' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ message: { content: '{"existing":{"title":"깨진값"},"changed":{}}' }, done: true, done_reason: 'stop' }), { status: 200 })
+    }) as typeof fetch
+
+    const result = await completeWireframeJson(ollamaSettings(), {}, '대시보드')
+    expect(calls).toBe(3)
+    expect(calls).toBeLessThanOrEqual(WIREFRAME_MAX_ATTEMPTS)
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.reason).toBe('invalid')
+      expect(result.attempts).toBe(3)
+    }
+  })
+
+  it('limits validation feedback length and strips markup', () => {
+    const long = `기존화면 카드 1 제목이 너무 깁니다. ${'가'.repeat(200)} <script>alert(1)</script>`
+    const sanitized = sanitizeWireframeValidationFeedback(long)
+    expect(sanitized.length).toBeLessThanOrEqual(WIREFRAME_VALIDATION_FEEDBACK_MAX)
+    expect(sanitized).not.toContain('<script>')
+    expect(sanitized).toContain('기존화면 카드 1 제목')
   })
 })

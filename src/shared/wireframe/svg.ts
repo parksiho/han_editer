@@ -23,6 +23,15 @@ function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, Math.max(0, max - 1))}…` : text
 }
 
+function clipToWidth(text: string, width: number, size = 11): string {
+  const maxChars = Math.max(1, Math.floor(Math.max(8, width) / Math.max(6, size * 0.72)))
+  return clip(text, maxChars)
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value))
+}
+
 function textEl(x: number, y: number, text: string, opts?: { size?: number; fill?: string; anchor?: string; weight?: string }): string {
   const size = opts?.size ?? 11
   const fill = opts?.fill ?? '#222'
@@ -176,52 +185,64 @@ function fieldFromCard(card: WireframeCard): WireframeField {
 
 function drawField(field: WireframeField, x: number, y: number, w: number, fullButton = false): { svg: string; height: number } {
   const parts: string[] = []
-  const labelX = field.n != null ? x + 22 : x
-  if (field.n != null) parts.push(numberBadge(x + 8, y + 8, field.n))
+  const safeW = Math.max(24, w)
+  const badge = field.n != null
+  const labelX = badge ? x + 22 : x
+  const labelW = Math.max(12, safeW - (badge ? 22 : 0))
+  if (badge) parts.push(numberBadge(x + 8, y + 8, field.n!))
   if (field.type !== 'button' && field.type !== 'checkbox') {
-    parts.push(textEl(labelX, y + 12, clip(field.label, 18), { size: 11, weight: '700' }))
+    parts.push(textEl(labelX, y + 12, clipToWidth(field.label, labelW, 11), { size: 11, weight: '700' }))
   }
   if (field.type === 'input' || field.type === 'select') {
     const boxY = y + 18
-    parts.push(rect(x, boxY, w, WIREFRAME_INPUT_HEIGHT, '#f7f7f7', '#9a9a9a'))
+    parts.push(rect(x, boxY, safeW, WIREFRAME_INPUT_HEIGHT, '#f7f7f7', '#9a9a9a'))
     const shown = field.type === 'select' ? (field.items?.[0] ?? WIREFRAME_VALUE_PLACEHOLDER) : WIREFRAME_VALUE_PLACEHOLDER
-    parts.push(textEl(x + 8, boxY + 23, clip(shown, 16), { size: 11, fill: '#666' }))
-    if (field.type === 'select') parts.push(textEl(x + w - 14, boxY + 23, '▾', { size: 11, anchor: 'middle' }))
+    parts.push(textEl(x + 8, boxY + 23, clipToWidth(shown, safeW - 24, 11), { size: 11, fill: '#666' }))
+    if (field.type === 'select') parts.push(textEl(x + safeW - 14, boxY + 23, '▾', { size: 11, anchor: 'middle' }))
     return { svg: parts.join(''), height: 18 + WIREFRAME_INPUT_HEIGHT }
   }
   if (field.type === 'checkbox') {
     const items = field.items ?? [field.label]
+    const boxX = clamp(labelX, x, x + safeW - 12)
     items.forEach((item, index) => {
       const iy = y + index * 20
-      parts.push(rect(labelX, iy, 12, 12, '#fff', '#666'))
-      parts.push(textEl(labelX + 18, iy + 10, clip(item, 16), { size: 10 }))
+      parts.push(rect(boxX, iy, 12, 12, '#fff', '#666'))
+      parts.push(textEl(boxX + 18, iy + 10, clipToWidth(item, Math.max(12, x + safeW - (boxX + 18)), 10), { size: 10 }))
     })
     return { svg: parts.join(''), height: Math.max(20, items.length * 20) }
   }
   const bh = WIREFRAME_INPUT_HEIGHT
-  const bw = fullButton ? w : Math.min(w, 120)
-  const bx = fullButton ? x : x + (w - bw) / 2
+  const bw = fullButton ? safeW : Math.min(safeW, 120)
+  const bx = fullButton ? x : x + (safeW - bw) / 2
   const by = field.n != null ? y + 18 : y
   parts.push(rect(bx, by, bw, bh, '#d9d9d9', '#666'))
-  parts.push(textEl(bx + bw / 2, by + 23, clip(field.label, 12), { size: 11, anchor: 'middle', weight: '700' }))
+  parts.push(textEl(bx + bw / 2, by + 23, clipToWidth(field.label, bw - 8, 11), { size: 11, anchor: 'middle', weight: '700' }))
   return { svg: parts.join(''), height: (field.n != null ? 18 : 0) + bh }
 }
 
-function drawFormPanel(card: WireframeCard, x: number, y: number, w: number, opts?: { compact?: boolean; fullButton?: boolean }): string {
+function drawFormPanel(
+  card: WireframeCard,
+  x: number,
+  y: number,
+  w: number,
+  opts?: { compact?: boolean; fullButton?: boolean; maxH?: number }
+): string {
   const fields = card.fields ?? [fieldFromCard(card)]
-  const pad = 16
-  const innerW = w - pad * 2
+  const pad = Math.min(16, Math.max(8, w * 0.06))
+  const innerW = Math.max(24, w - pad * 2)
+  const maxBottom = opts?.maxH != null ? y + opts.maxH - 6 : Number.POSITIVE_INFINITY
   let cursor = y + 36
   const body: string[] = []
   fields.forEach((field) => {
     const drawn = drawField(field, x + pad, cursor, innerW, Boolean(opts?.fullButton) && field.type === 'button')
+    if (cursor + drawn.height > maxBottom) return
     body.push(drawn.svg)
     cursor += drawn.height + 12
   })
-  const panelH = cursor - y + 4
+  const panelH = opts?.maxH != null ? Math.min(opts.maxH, cursor - y + 4) : cursor - y + 4
   return [
     rect(x, y, w, panelH, '#fff', '#8d8d8d'),
-    textEl(x + w / 2, y + 22, clip(card.title, 18), { size: 13, anchor: 'middle', weight: '700' }),
+    textEl(x + w / 2, y + 22, clipToWidth(card.title, w - 16, 13), { size: 13, anchor: 'middle', weight: '700' }),
     ...body
   ].join('')
 }
@@ -238,14 +259,14 @@ function formPanelHeight(card: WireframeCard): number {
 }
 
 function drawCard(card: WireframeCard, x: number, y: number, w: number, h: number, seed: number): string {
-  if (card.type === 'form' || card.type === 'panel') return drawFormPanel(card, x, y, w)
+  if (card.type === 'form' || card.type === 'panel') return drawFormPanel(card, x, y, w, { maxH: h })
   if (card.type === 'input' || card.type === 'button' || card.type === 'select' || card.type === 'checkbox') {
-    return drawFormPanel({ ...card, type: 'form', fields: [fieldFromCard(card)] }, x, y, Math.min(w, 280))
+    return drawFormPanel({ ...card, type: 'form', fields: [fieldFromCard(card)] }, x, y, Math.min(w, 280), { maxH: h })
   }
   const parts = [rect(x, y, w, h, '#fff', '#8d8d8d')]
   const titleX = card.n != null ? x + 24 : x + 8
   if (card.n != null) parts.push(numberBadge(x + 12, y + 13, card.n))
-  parts.push(textEl(titleX, y + 17, clip(card.title, 18), { size: 11, weight: '700' }))
+  parts.push(textEl(titleX, y + 17, clipToWidth(card.title, w - (titleX - x) - 8, 11), { size: 11, weight: '700' }))
   if (card.type === 'kpi') parts.push(drawKpi(card, x, y, w, h))
   else if (card.type === 'table') parts.push(drawTable(card, x, y, w, h))
   else if (card.type === 'line') parts.push(drawLineChart(card, x, y, w, h, seed))
@@ -256,23 +277,112 @@ function drawCard(card: WireframeCard, x: number, y: number, w: number, h: numbe
   return parts.join('')
 }
 
+const QUERY_MIN_FIELD_W = 64
+const QUERY_BTN_W = 42
+const QUERY_BTN_H = 18
+const QUERY_GAP = 8
+const QUERY_PAD = 8
+const QUERY_LABEL_H = 12
+const QUERY_INPUT_H = 18
+
+function queryRowCounts(itemCount: number, firstRowW: number, otherRowW: number): number[] {
+  const rows: number[] = []
+  let remaining = itemCount
+  let rowW = Math.max(24, firstRowW)
+  while (remaining > 0) {
+    let fit = 1
+    while (fit < remaining) {
+      const needed = (fit + 1) * QUERY_MIN_FIELD_W + fit * QUERY_GAP
+      if (needed <= rowW) fit += 1
+      else break
+    }
+    rows.push(fit)
+    remaining -= fit
+    rowW = Math.max(24, otherRowW)
+  }
+  return rows
+}
+
 function drawQuery(card: WireframeCard, x: number, y: number, w: number, h: number): string {
   const items = card.items ?? ['조건']
   const parts: string[] = []
-  const top = y + 28
-  const gap = 8
-  const slotW = Math.max(48, (w - 16 - gap * items.length) / Math.max(1, items.length) - 8)
-  items.forEach((item, index) => {
-    const ix = x + 8 + index * (slotW + 36)
-    parts.push(textEl(ix, top + 10, clip(item, 8), { size: 9 }))
-    parts.push(rect(ix, top + 14, slotW, 18, '#f7f7f7', '#9a9a9a'))
-    parts.push(textEl(ix + 6, top + 27, WIREFRAME_VALUE_PLACEHOLDER, { size: 10, fill: '#666' }))
+  const innerX = x + QUERY_PAD
+  const innerRight = x + w - QUERY_PAD
+  const innerW = Math.max(24, innerRight - innerX)
+  const btnW = Math.min(QUERY_BTN_W, innerW)
+  const top = y + 26
+  const bottom = y + h - 4
+  const firstRowW = Math.max(24, innerW - btnW - QUERY_GAP)
+  const rowCounts = queryRowCounts(items.length, firstRowW, innerW)
+  const availableH = Math.max(QUERY_LABEL_H + 12, bottom - top)
+  const rowH = Math.max(QUERY_LABEL_H + 12, Math.min(QUERY_LABEL_H + QUERY_INPUT_H + 6, availableH / Math.max(1, rowCounts.length)))
+  const inputH = Math.max(12, Math.min(QUERY_INPUT_H, rowH - QUERY_LABEL_H - 2))
+
+  let itemIndex = 0
+  rowCounts.forEach((count, row) => {
+    const rowTop = top + row * rowH
+    if (rowTop + QUERY_LABEL_H > bottom) return
+    const rowW = row === 0 ? firstRowW : innerW
+    const fieldW = Math.max(16, (rowW - QUERY_GAP * Math.max(0, count - 1)) / count)
+    for (let i = 0; i < count; i++) {
+      const item = items[itemIndex++]
+      const ix = innerX + i * (fieldW + QUERY_GAP)
+      const boxW = Math.min(fieldW, innerRight - ix)
+      if (boxW <= 0) continue
+      parts.push(textEl(ix, rowTop + 10, clipToWidth(item, boxW, 9), { size: 9 }))
+      const boxY = rowTop + QUERY_LABEL_H
+      if (boxY + inputH <= bottom + 0.5) {
+        parts.push(rect(ix, boxY, boxW, inputH, '#f7f7f7', '#9a9a9a'))
+        parts.push(textEl(ix + 6, boxY + inputH * 0.72, WIREFRAME_VALUE_PLACEHOLDER, { size: 10, fill: '#666' }))
+      }
+    }
   })
-  const btnX = x + w - 52
-  parts.push(rect(btnX, top + 14, 42, 18, '#d9d9d9', '#666'))
-  parts.push(textEl(btnX + 21, top + 27, '조회', { size: 10, anchor: 'middle', weight: '700' }))
-  void h
+
+  const btnX = clamp(innerRight - btnW, x + QUERY_PAD, innerRight - btnW)
+  const btnY = clamp(top + QUERY_LABEL_H, y + 4, Math.max(y + 4, bottom - QUERY_BTN_H))
+  parts.push(rect(btnX, btnY, btnW, Math.min(QUERY_BTN_H, Math.max(12, bottom - btnY)), '#d9d9d9', '#666'))
+  parts.push(textEl(btnX + btnW / 2, btnY + 13, '조회', { size: 10, anchor: 'middle', weight: '700' }))
   return parts.join('')
+}
+
+export interface WireframeCardBox {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+export function layoutWireframeCards(screen: WireframeScreen, size?: { width?: number; height?: number }): WireframeCardBox[] {
+  const width = size?.width ?? WIREFRAME_SVG_WIDTH
+  const height = size?.height ?? WIREFRAME_SVG_HEIGHT
+  const standaloneLogin = !screen.sidebar && !screen.topBar && screen.cards.length === 1 && (screen.cards[0].type === 'form' || screen.cards[0].type === 'panel')
+  if (standaloneLogin) {
+    const boxW = 280
+    const boxH = formPanelHeight(screen.cards[0])
+    return [{ x: (width - boxW) / 2, y: (height - boxH) / 2, w: boxW, h: boxH }]
+  }
+  const hasSidebar = Boolean(screen.sidebar)
+  const hasTopBar = Boolean(screen.topBar)
+  const contentX = hasSidebar ? SIDEBAR_W : 0
+  const contentW = width - contentX
+  const topH = hasTopBar ? TOPBAR_H : 0
+  const gridX = contentX + PAD
+  const gridY = topH + 28
+  const gridW = contentW - PAD * 2
+  const gridH = height - gridY - PAD
+  const cellW = gridW / screen.grid.cols
+  const cellH = gridH / screen.grid.rows
+  const gap = 6
+  return screen.cards.map((card) => {
+    const x = gridX + card.col * cellW + gap / 2
+    const y = gridY + card.row * cellH + gap / 2
+    const w = card.colSpan * cellW - gap
+    const h = card.rowSpan * cellH - gap
+    if (card.type === 'input' || card.type === 'button' || card.type === 'select' || card.type === 'checkbox') {
+      return { x, y, w: Math.min(w, 280), h }
+    }
+    return { x, y, w, h }
+  })
 }
 
 export function renderWireframeSvg(screen: WireframeScreen, size?: { width?: number; height?: number }): string {
