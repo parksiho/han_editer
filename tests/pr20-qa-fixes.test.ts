@@ -3,10 +3,11 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { loadHwpxPackage, saveHwpxPackage } from '../src/shared/hwpx/package'
 import { PatchHistory } from '../src/shared/hwpx/transaction'
-import { ancestor, attr, cellDirectParagraphs, descendants, paragraphDirectText, parseXml } from '../src/shared/hwpx/xml'
+import { ancestor, attr, cellDirectParagraphs, childElements, descendants, localName, paragraphDirectText, parseXml } from '../src/shared/hwpx/xml'
 import { createSolidPng } from '../src/shared/capture/png-markers'
 import { captureDisplaySizeMm } from '../src/shared/capture/display-size'
 import { captureVisionGuide } from '../src/shared/capture/vision-guide'
+import { installRhwpRuntimePolyfill } from '../src/shared/rhwp/polyfill'
 
 const fixturePath = join(process.cwd(), 'tests/fixtures/sample-ems-deliverable.hwpx')
 
@@ -92,7 +93,8 @@ describe('PR20 QA fixes', () => {
     const afterFirstSection = history.current.getText('Contents/section0.xml')
     expect(pictureCount(history)).toBe(1)
     expect(addedBinData(history, beforeNames)).toHaveLength(1)
-    expect(history.current.getText('Contents/section0.xml')).toContain('hanEditerCapture="numbered"')
+    expect(history.current.getText('Contents/section0.xml')).toContain('<hp:shapeComment>han-editer:numbered</hp:shapeComment>')
+    expect(history.current.getText('Contents/section0.xml')).not.toContain('hanEditerCapture=')
 
     await history.applyTurn([numberedOp(history, second)])
     expect(pictureCount(history)).toBe(1)
@@ -154,7 +156,7 @@ describe('PR20 QA fixes', () => {
     await history.applyTurn([imageOp(history, original, { caption: 'original.png' })])
     expect(pictureCount(history)).toBe(2)
     const xml = history.current.getText('Contents/section0.xml')
-    expect(xml).toContain('hanEditerCapture="numbered"')
+    expect(xml).toContain('han-editer:numbered')
     const paras = cellDirectParagraphs(layoutCell(history))
     expect(paras.filter((para) => descendants(para, 'pic').length > 0)).toHaveLength(2)
     expect(paras.map((para) => paragraphDirectText(para))).toContain('original.png')
@@ -178,7 +180,8 @@ describe('PR20 QA fixes', () => {
     await history.applyTurn([numberedOp(history, createSolidPng(20, 12, [8, 8, 8, 255]))])
     expect(pictureCount(history)).toBe(1)
     expect(addedBinData(history, beforeNames)).toHaveLength(1)
-    expect(history.current.getText('Contents/section0.xml').match(/hanEditerCapture="numbered"/g)).toHaveLength(1)
+    expect(history.current.getText('Contents/section0.xml').match(/han-editer:numbered/g)).toHaveLength(1)
+    expect(history.current.getText('Contents/section0.xml')).not.toContain('hanEditerCapture=')
   })
 
   it('keeps BinData referenced from header.xml or a masterpage after numbered replacement', async () => {
@@ -202,6 +205,122 @@ describe('PR20 QA fixes', () => {
     expect(history.current.getText('Contents/header.xml')).toContain(`binaryItemIDRef="${sharedId}"`)
     expect(history.current.getText('Contents/masterpage0.xml')).toContain(`binaryItemIDRef="${sharedId}"`)
     expect(pictureCount(history)).toBe(1)
+  })
+
+  it('does not duplicate secPr when inserting into a body paragraph', async () => {
+    const history = await loadFixture()
+    const target = history.index().paragraphs.find((para) => !para.cellNodeId && !para.inHeaderFooter && para.text.includes('샘플 EMS'))
+    if (!target) throw new Error('missing body paragraph')
+    const before = history.current.getText('Contents/section0.xml')
+    expect(before.match(/<hp:secPr\b/g)).toHaveLength(1)
+    await history.applyTurn([
+      {
+        type: 'insert_image',
+        targetNodeId: target.nodeId,
+        imageDataBase64: createSolidPng(20, 12).toString('base64'),
+        mimeType: 'image/png',
+        caption: 'body.png'
+      }
+    ])
+    const xml = history.current.getText('Contents/section0.xml')
+    expect(xml.match(/<hp:secPr\b/g)).toHaveLength(1)
+    const doc = parseXml(xml)
+    const imagePara = descendants(doc, 'p').find((para) => descendants(para, 'pic').length > 0 && paragraphDirectText(para) === 'body.png')
+    expect(imagePara).toBeTruthy()
+    expect(descendants(imagePara!, 'secPr')).toHaveLength(0)
+    expect(descendants(imagePara!, 'tbl')).toHaveLength(0)
+    expect(descendants(imagePara!, 'ctrl')).toHaveLength(0)
+  })
+
+  it('does not duplicate table ids when inserting into a paragraph that already has a table', async () => {
+    const history = await loadFixture()
+    const xml = history.current.getText('Contents/section0.xml')
+    history.current.setData(
+      'Contents/section0.xml',
+      xml.replace(
+        '</hs:sec>',
+        `<hp:p id="4800" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="0"><hp:t>표가 있는 문단</hp:t><hp:tbl id="9200" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="0" rowCnt="1" colCnt="1" cellSpacing="0" borderFillIDRef="2" noAdjust="0"><hp:sz width="8000" widthRelTo="ABSOLUTE" height="1800" heightRelTo="ABSOLUTE" protect="0"/><hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/><hp:outMargin left="0" right="0" top="0" bottom="0"/><hp:inMargin left="140" right="140" top="140" bottom="140"/><hp:tr>${cellXml({ col: 0, row: 0, text: '칸', width: 8000, height: 1800, paraId: '4801' })}</hp:tr></hp:tbl></hp:run></hp:p></hs:sec>`
+      )
+    )
+    const target = history.index().paragraphs.find((para) => para.text.includes('표가 있는 문단'))
+    if (!target) throw new Error('missing table paragraph')
+    await history.applyTurn([
+      {
+        type: 'insert_image',
+        targetNodeId: target.nodeId,
+        imageDataBase64: createSolidPng(16, 10).toString('base64'),
+        mimeType: 'image/png'
+      }
+    ])
+    const after = parseXml(history.current.getText('Contents/section0.xml'))
+    const tableIds = descendants(after, 'tbl').map((tbl) => attr(tbl, 'id'))
+    expect(tableIds.filter((id) => id === '9200')).toHaveLength(1)
+    expect(new Set(tableIds).size).toBe(tableIds.length)
+  })
+
+  it('replaces a numbered capture by shapeComment and keeps the existing description', async () => {
+    const history = await loadFixture()
+    await history.applyTurn([numberedOp(history, createSolidPng(20, 12, [1, 2, 3, 255]))])
+    const xml = history.current.getText('Contents/section0.xml')
+    history.current.setData(
+      'Contents/section0.xml',
+      xml.replace('<hp:shapeComment>han-editer:numbered</hp:shapeComment>', '<hp:shapeComment>로그인 화면 han-editer:numbered</hp:shapeComment>')
+    )
+    await history.applyTurn([numberedOp(history, createSolidPng(20, 12, [4, 5, 6, 255]))])
+    const after = history.current.getText('Contents/section0.xml')
+    expect(pictureCount(history)).toBe(1)
+    expect(after).toContain('<hp:shapeComment>로그인 화면 han-editer:numbered</hp:shapeComment>')
+    expect(after).not.toContain('hanEditerCapture=')
+    const pic = descendants(layoutCell(history), 'pic')[0]
+    expect(pic).toBeTruthy()
+    const names = childElements(pic!).map((node) => localName(node))
+    expect(names.at(-1)).toBe('shapeComment')
+    expect(names.indexOf('shapeComment')).toBeGreaterThan(names.indexOf('outMargin'))
+  })
+
+  it('still replaces a numbered capture after @rhwp/core resaves the file', async () => {
+    const history = await loadFixture()
+    await history.applyTurn([numberedOp(history, createSolidPng(20, 12, [7, 7, 7, 255]))])
+    const saved = await saveHwpxPackage(history.current)
+    installRhwpRuntimePolyfill()
+    const init = (await import('@rhwp/core')).default
+    const { HwpDocument } = await import('@rhwp/core')
+    const wasm = readFileSync(join(process.cwd(), 'node_modules/@rhwp/core/rhwp_bg.wasm'))
+    await init({ module_or_path: wasm })
+    const doc = new HwpDocument(new Uint8Array(saved))
+    let exported: Uint8Array
+    try {
+      exported = doc.exportHwpx()
+    } finally {
+      doc.free()
+    }
+    const resaved = Buffer.from(exported)
+    const reloaded = new PatchHistory(await loadHwpxPackage(resaved), resaved)
+    expect(reloaded.current.getText('Contents/section0.xml')).toContain('han-editer:numbered')
+    const beforeNames = reloaded.current.listNames()
+    await reloaded.applyTurn([numberedOp(reloaded, createSolidPng(20, 12, [3, 3, 3, 255]))])
+    expect(pictureCount(reloaded)).toBe(1)
+    expect(addedBinData(reloaded, beforeNames)).toHaveLength(1)
+  })
+
+  it('still replaces a numbered capture marked with the old hanEditerCapture attribute', async () => {
+    const history = await loadFixture()
+    const beforeNames = history.current.listNames()
+    await history.applyTurn([numberedOp(history, createSolidPng(20, 12, [2, 2, 2, 255]))])
+    const xml = history.current.getText('Contents/section0.xml')
+    history.current.setData(
+      'Contents/section0.xml',
+      xml.replace(
+        /<hp:pic\b([^>]*)>((?:(?!<hp:pic\b)[\s\S])*?)<hp:shapeComment>han-editer:numbered<\/hp:shapeComment><\/hp:pic>/,
+        '<hp:pic hanEditerCapture="numbered"$1>$2</hp:pic>'
+      )
+    )
+    expect(history.current.getText('Contents/section0.xml')).toContain('hanEditerCapture="numbered"')
+    await history.applyTurn([numberedOp(history, createSolidPng(20, 12, [8, 8, 8, 255]))])
+    expect(pictureCount(history)).toBe(1)
+    expect(addedBinData(history, beforeNames)).toHaveLength(1)
+    expect(history.current.getText('Contents/section0.xml')).toContain('han-editer:numbered')
+    expect(history.current.getText('Contents/section0.xml')).not.toContain('hanEditerCapture=')
   })
 
   it('keeps aspect ratio when a tiny image is scaled up to the minimum display size', () => {
