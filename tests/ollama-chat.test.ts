@@ -421,4 +421,25 @@ describe('Ollama chat 400 investigation and recovery', () => {
       { type: 'fill_table_cell', nodeId: 'n1', text: '샘플', newText: '샘플' }
     ])
   })
+
+  it('yields each Ollama content chunk once and ignores thinking tokens', async () => {
+    mockFetch(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/show')) {
+        return jsonResponse({ capabilities: ['completion', 'tools'], model_info: { 'llama.context_length': 8192 } })
+      }
+      if (url.endsWith('/api/ps')) return jsonResponse({ models: [] })
+      if (url.endsWith('/api/chat')) {
+        return ndjsonResponse([
+          '{"message":{"role":"assistant","thinking":"참","content":""},"done":false}\n',
+          '{"message":{"role":"assistant","content":"참"},"done":false}\n',
+          '{"message":{"role":"assistant","content":"고"},"done":false}\n',
+          '{"message":{"role":"assistant","content":" 자료의"},"done":true}\n'
+        ])
+      }
+      return jsonResponse({ models: [] })
+    })
+    const chunks = await collect(streamChat(settings(), {}, [{ role: 'user', content: '안녕' }]))
+    expect(chunks.filter((chunk) => chunk.type === 'text').map((chunk) => chunk.text)).toEqual(['참', '고', ' 자료의'])
+  })
 })

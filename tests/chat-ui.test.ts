@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_AI_SETTINGS } from '../src/shared/types'
 import {
+  appendAssistantText,
   assistantBubbleText,
   beginChatTurn,
   emptyChatUsageLabel,
@@ -21,6 +22,36 @@ describe('AI chat UI helpers', () => {
   it('does not send while a Korean IME composition is active', () => {
     expect(shouldSubmitComposerKey({ key: 'Enter', shiftKey: false, isComposing: true })).toBe(false)
     expect(shouldSubmitComposerKey({ key: 'Enter', shiftKey: false, keyCode: 229 })).toBe(false)
+  })
+
+  it('appends streamed assistant text without mutating previous state', () => {
+    const original = [
+      { role: 'user' as const, content: '칸을 채워 주세요.' },
+      { role: 'assistant' as const, content: '' }
+    ]
+    const first = appendAssistantText(original, '참고')
+    const second = appendAssistantText(first, ' 자료의')
+    expect(original[1]?.content).toBe('')
+    expect(first[1]?.content).toBe('참고')
+    expect(second[1]?.content).toBe('참고 자료의')
+    expect(second[1]).not.toBe(original[1])
+    expect(appendAssistantText(second, '참고 자료의')).toEqual([
+      { role: 'user', content: '칸을 채워 주세요.' },
+      { role: 'assistant', content: '참고 자료의참고 자료의' }
+    ])
+  })
+
+  it('does not double streamed text when a React updater is invoked twice', () => {
+    const original = [
+      { role: 'user' as const, content: '칸을 채워 주세요.' },
+      { role: 'assistant' as const, content: '참' }
+    ]
+    const updater = (prev: typeof original) => appendAssistantText(prev, '고')
+    const once = updater(original)
+    const twice = updater(original)
+    expect(once[1]?.content).toBe('참고')
+    expect(twice[1]?.content).toBe('참고')
+    expect(original[1]?.content).toBe('참')
   })
 
   it('replaces empty assistant bubbles with streaming or proposal guidance', () => {

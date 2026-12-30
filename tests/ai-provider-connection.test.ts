@@ -163,6 +163,22 @@ describe('AI provider connection, models, and SSE recovery', () => {
     expect(failed.error).toBeTruthy()
   })
 
+  it('yields each OpenAI-compatible SSE text delta once', async () => {
+    mockFetch(async () => {
+      const { response } = sseResponse([
+        'data: {"choices":[{"delta":{"content":"참"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"고"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":" 자료의"}}]}\n\n',
+        'data: [DONE]\n\n'
+      ])
+      return response
+    })
+    const chunks = await collect(
+      streamChat(settings({ provider: 'openai' }), { openai: 'sk-test' }, [{ role: 'user', content: '안녕' }])
+    )
+    expect(chunks.filter((chunk) => chunk.type === 'text').map((chunk) => chunk.text)).toEqual(['참', '고', ' 자료의'])
+  })
+
   it('rolls back SSE cancel, timeout, and 429 while cleaning AbortController resources', async () => {
     const hanging = sseResponse(['data: {"choices":[{"delta":{"content":"부분"}}]}\n\n'], true)
     mockFetch(async () => hanging.response)

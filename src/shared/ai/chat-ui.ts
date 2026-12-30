@@ -35,6 +35,18 @@ export function assistantBubbleText(options: {
   return { text: '응답 내용이 없습니다.', placeholder: true }
 }
 
+export function appendAssistantText(messages: ChatHistoryItem[], text: string): ChatHistoryItem[] {
+  if (!text) return messages
+  const next = messages.map((message) => ({ ...message }))
+  const last = next[next.length - 1]
+  if (last?.role === 'assistant') {
+    next[next.length - 1] = { ...last, content: `${last.content}${text}` }
+    return next
+  }
+  next.push({ role: 'assistant', content: text })
+  return next
+}
+
 export function markAssistantProposalNotice(messages: ChatHistoryItem[]): ChatHistoryItem[] {
   const last = messages[messages.length - 1]
   if (last?.role !== 'assistant' || last.content.trim() || last.notice === 'proposal-created') return messages

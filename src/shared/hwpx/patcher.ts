@@ -1208,6 +1208,9 @@ function applyUpdateParagraph(batch: PatchBatch, target: ResolvedTarget, op: Ext
     const readable = readDirectEditParagraph(target.para)
     if (!readable.ok) throw new PatchError(readable.reason)
     const before = readable.text
+    if (before === sanitizeXmlText(op.newText)) {
+      return { nodeId: op.nodeId, kind: 'modified', before, after: before }
+    }
     try {
       writeDirectEditParagraph(target.para, op.newText)
     } catch (error) {
@@ -1218,6 +1221,9 @@ function applyUpdateParagraph(batch: PatchBatch, target: ResolvedTarget, op: Ext
     return { nodeId: op.nodeId, kind: 'modified', before, after: after.ok ? after.text : sanitizeXmlText(op.newText) }
   }
   const before = paragraphDirectText(target.para)
+  if (before === sanitizeXmlText(op.newText)) {
+    return { nodeId: op.nodeId, kind: 'modified', before, after: before }
+  }
   writeDirectText(target.para, op.newText)
   normalizeGuideStyles(batch, target.para, before)
   return { nodeId: op.nodeId, kind: 'modified', before, after: paragraphDirectText(target.para) }
@@ -1227,6 +1233,9 @@ function applyFillTableCell(batch: PatchBatch, target: ResolvedTarget, op: Extra
   if (!target.cell) throw new PatchError(`셀을 찾을 수 없습니다: ${op.nodeId ?? target.nodeId}`)
   const cell = target.cell
   const before = cellDirectText(cell)
+  if (before === sanitizeXmlText(op.newText)) {
+    return { nodeId: target.nodeId, kind: 'modified', before, after: before }
+  }
   inheritEmptyCellStyles(cell)
   const addr = descendants(cell, 'cellAddr')[0]
   const span = descendants(cell, 'cellSpan')[0]
