@@ -1,0 +1,150 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { loadHwpxPackage, saveHwpxPackage } from '../src/shared/hwpx/package'
+import { PatchHistory } from '../src/shared/hwpx/transaction'
+import { ancestor, attr, cellDirectParagraphs, descendants, paragraphDirectText, parseXml } from '../src/shared/hwpx/xml'
+import { createSolidPng } from '../src/shared/capture/png-markers'
+import { captureDisplaySizeMm } from '../src/shared/capture/display-size'
+import { captureVisionGuide } from '../src/shared/capture/vision-guide'
+
+const fixturePath = join(process.cwd(), 'tests/fixtures/sample-ems-deliverable.hwpx')
+
+function paraXml(id: string, text: string): string {
+  return `<hp:p id="${id}" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="0"><hp:t>${text}</hp:t></hp:run></hp:p>`
+}
+
+function cellXml(opts: { col: number; row: number; text?: string; paragraphs?: string[]; header?: string; width: number; height: number; paraId: string }): string {
+  const paragraphs = opts.paragraphs ?? [opts.text ?? '']
+  const body = paragraphs.map((text, i) => paraXml(String(Number(opts.paraId) + i), text)).join('')
+  return `<hp:tc name="" header="${opts.header ?? '0'}" hasMargin="0" protect="0" editable="0" dirty="0" borderFillIDRef="2"><hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="CENTER" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">${body}</hp:subList><hp:cellAddr colAddr="${opts.col}" rowAddr="${opts.row}"/><hp:cellSpan colSpan="1" rowSpan="1"/><hp:cellSz width="${opts.width}" height="${opts.height}"/><hp:cellMargin left="140" right="140" top="140" bottom="140"/></hp:tc>`
+}
+
+function screenCardTableXml(layoutParagraphs: string[]): string {
+  const rows = [
+    `<hp:tr>${cellXml({ col: 0, row: 0, text: '화면 ID', header: '1', width: 8000, height: 1800, paraId: '4101' })}${cellXml({ col: 1, row: 0, text: '', width: 34520, height: 1800, paraId: '4102' })}</hp:tr>`,
+    `<hp:tr>${cellXml({ col: 0, row: 1, text: '화면 구성', header: '1', width: 8000, height: 3600, paraId: '4103' })}${cellXml({ col: 1, row: 1, paragraphs: layoutParagraphs, width: 34520, height: 3600, paraId: '4104' })}</hp:tr>`
+  ]
+  return `<hp:tbl id="9101" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="1" rowCnt="2" colCnt="2" cellSpacing="0" borderFillIDRef="2" noAdjust="0"><hp:sz width="42520" widthRelTo="ABSOLUTE" height="7200" heightRelTo="ABSOLUTE" protect="0"/><hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/><hp:outMargin left="0" right="0" top="0" bottom="0"/><hp:inMargin left="140" right="140" top="140" bottom="140"/>${rows.join('')}</hp:tbl>`
+}
+
+async function loadFixture(layoutParagraphs = ['&lt;기존화면&gt;', '&lt;변경화면&gt;']) {
+  const bytes = readFileSync(fixturePath)
+  const pkg = await loadHwpxPackage(bytes)
+  const xml = pkg.getText('Contents/section0.xml')
+  pkg.setData('Contents/section0.xml', xml.replace('</hs:sec>', `<hp:p id="4000" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="0">${screenCardTableXml(layoutParagraphs)}<hp:t/></hp:run></hp:p></hs:sec>`))
+  return new PatchHistory(pkg, bytes)
+}
+
+function layoutCell(history: PatchHistory) {
+  const doc = parseXml(history.current.getText('Contents/section0.xml'))
+  const table = descendants(doc, 'tbl').find((tbl) => attr(tbl, 'id') === '9101')
+  const cell = descendants(table!, 'tc').find((tc) => {
+    const addr = descendants(tc, 'cellAddr')[0]
+    return addr && attr(addr, 'rowAddr') === '1' && attr(addr, 'colAddr') === '1'
+  })
+  if (!cell) throw new Error('layout cell missing')
+  return cell
+}
+
+function imageOp(history: PatchHistory, png: Buffer) {
+  const cell = history.index().cells.find((item) => item.rowAddr === 1 && item.colAddr === 1 && item.text.includes('기존화면') || item.rowAddr === 1 && item.colAddr === 1 && item.text.includes('화면 설명'))
+  if (!cell) throw new Error('missing layout cell id')
+  return {
+    type: 'insert_image' as const,
+    targetNodeId: cell.nodeId,
+    imageDataBase64: png.toString('base64'),
+    mimeType: 'image/png',
+    widthMm: 40,
+    heightMm: 24
+  }
+}
+
+function pictureCount(history: PatchHistory): number {
+  return descendants(layoutCell(history), 'pic').length
+}
+
+function addedBinData(history: PatchHistory, before: string[]): string[] {
+  return history.current.listNames().filter((name) => /^BinData\/image\d+\./i.test(name) && !before.includes(name))
+}
+
+function manifestImageIds(history: PatchHistory): string[] {
+  return [...history.current.getText('Contents/content.hpf').matchAll(/id="(image\d+)"/g)].map((match) => match[1])
+}
+
+describe('PR20 QA fixes', () => {
+  it('replaces the existing capture image and restores it on undo', async () => {
+    const history = await loadFixture()
+    const beforeNames = history.current.listNames()
+    const beforeManifest = manifestImageIds(history)
+    const originalSection = history.current.getText('Contents/section0.xml')
+    const first = createSolidPng(32, 20, [10, 20, 30, 255])
+    const second = createSolidPng(32, 20, [200, 10, 10, 255])
+
+    await history.applyTurn([imageOp(history, first)])
+    const afterFirstNames = history.current.listNames()
+    const afterFirstSection = history.current.getText('Contents/section0.xml')
+    expect(pictureCount(history)).toBe(1)
+    expect(addedBinData(history, beforeNames)).toHaveLength(1)
+
+    await history.applyTurn([imageOp(history, second)])
+    expect(pictureCount(history)).toBe(1)
+    expect(addedBinData(history, beforeNames)).toHaveLength(1)
+    expect(manifestImageIds(history).filter((id) => !beforeManifest.includes(id))).toHaveLength(1)
+    const replaced = history.current.get(addedBinData(history, beforeNames)[0]!)
+    expect(replaced?.data.equals(second)).toBe(true)
+
+    await history.undo()
+    expect(pictureCount(history)).toBe(1)
+    expect(history.current.getText('Contents/section0.xml')).toBe(afterFirstSection)
+    expect(history.current.listNames().sort()).toEqual(afterFirstNames.sort())
+
+    await history.undo()
+    expect(pictureCount(history)).toBe(0)
+    expect(history.current.getText('Contents/section0.xml')).toBe(originalSection)
+    expect(addedBinData(history, beforeNames)).toHaveLength(0)
+  })
+
+  it('keeps BinData that another picture still references', async () => {
+    const history = await loadFixture()
+    const beforeNames = history.current.listNames()
+    await history.applyTurn([imageOp(history, createSolidPng(24, 16))])
+    const sharedName = addedBinData(history, beforeNames)[0]!
+    const sharedId = sharedName.replace(/^BinData\//, '').replace(/\.[^.]+$/, '')
+    const xml = history.current.getText('Contents/section0.xml')
+    history.current.setData(
+      'Contents/section0.xml',
+      xml.replace('</hs:sec>', `<hp:p id="4999" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="0"><hp:pic id="9001" instid="9001"><hc:img xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" binaryItemIDRef="${sharedId}"/></hp:pic><hp:t/></hp:run></hp:p></hs:sec>`)
+    )
+    await history.applyTurn([imageOp(history, createSolidPng(24, 16, [1, 2, 3, 255]))])
+    expect(history.current.get(sharedName)).toBeTruthy()
+    expect(history.current.getText('Contents/content.hpf')).toContain(`id="${sharedId}"`)
+    expect(pictureCount(history)).toBe(1)
+  })
+
+  it('puts a cell image in its own paragraph when <기존화면> is missing', async () => {
+    const history = await loadFixture(['화면 설명 문단'])
+    await history.applyTurn([imageOp(history, createSolidPng(20, 12))])
+    const paras = cellDirectParagraphs(layoutCell(history))
+    expect(paras.map((para) => paragraphDirectText(para))).toEqual(['화면 설명 문단', ''])
+    expect(descendants(paras[0], 'pic')).toHaveLength(0)
+    expect(descendants(paras[1], 'pic').length).toBeGreaterThan(0)
+    const ids = paras.map((para) => attr(para, 'id'))
+    expect(new Set(ids).size).toBe(ids.length)
+  })
+
+  it('omits the non-vision sentence when vision support was not confirmed', () => {
+    expect(captureVisionGuide(false, false)).toBeNull()
+    expect(captureVisionGuide(false, true)).toContain('비전 기능이 없는 모델입니다')
+    expect(captureVisionGuide(true, true)).toContain('비전 모델이 제안한 번호입니다')
+  })
+
+  it('keeps aspect ratio when a tiny image is scaled up to the minimum display size', () => {
+    const tiny = captureDisplaySizeMm(8, 4)
+    expect(tiny.widthMm / tiny.heightMm).toBeCloseTo(2)
+    expect(tiny.widthMm).toBeGreaterThanOrEqual(20)
+    expect(tiny.heightMm).toBeGreaterThanOrEqual(12)
+    const wide = captureDisplaySizeMm(800, 200)
+    expect(wide.widthMm / wide.heightMm).toBeCloseTo(4)
+  })
+})

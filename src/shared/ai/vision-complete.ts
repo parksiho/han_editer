@@ -19,6 +19,7 @@ export interface VisionImageInput {
 
 export interface VisionSupportResult {
   supported: boolean
+  confirmed: boolean
   reason: string
 }
 
@@ -52,18 +53,20 @@ function textFromUnknown(value: unknown): string {
 export async function detectVisionSupport(settings: AiSettings, signal?: AbortSignal): Promise<VisionSupportResult> {
   if (settings.provider === 'ollama') {
     const model = normalizeOllamaModelName(settings.ollamaModel)
-    if (!model) return { supported: false, reason: 'Ollama 모델이 선택되지 않았습니다.' }
+    if (!model) return { supported: false, confirmed: false, reason: 'Ollama 모델이 선택되지 않았습니다.' }
     const show = await fetchOllamaShow(settings.ollamaBaseUrl, model, signal)
     if (show?.capabilities) {
       const supported = show.capabilities.includes('vision')
       return {
         supported,
+        confirmed: true,
         reason: supported ? '현재 Ollama 모델이 비전을 지원합니다.' : '현재 Ollama 모델은 비전을 지원하지 않습니다. 미리보기에서 직접 마커를 찍으십시오.'
       }
     }
     const guessed = inferVisionSupport(settings)
     return {
       supported: guessed,
+      confirmed: guessed,
       reason: guessed
         ? '모델 이름으로 비전 지원을 추정했습니다.'
         : '비전 지원을 확인하지 못했습니다. 미리보기에서 직접 마커를 찍으십시오.'
@@ -72,6 +75,7 @@ export async function detectVisionSupport(settings: AiSettings, signal?: AbortSi
   const supported = inferVisionSupport(settings)
   return {
     supported,
+    confirmed: true,
     reason: supported ? '현재 모델이 비전을 지원합니다.' : '현재 모델은 비전을 지원하지 않습니다. 미리보기에서 직접 마커를 찍으십시오.'
   }
 }

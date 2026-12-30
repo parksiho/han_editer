@@ -982,6 +982,7 @@ export default function App() {
         targetNodeId: target,
         descriptionText: descriptionTextForLayoutCell(index, target),
         vision: support.supported,
+        visionConfirmed: support.confirmed,
         notice,
         markers
       })

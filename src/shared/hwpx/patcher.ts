@@ -1346,7 +1346,16 @@ function resolveImageTargetParagraph(batch: PatchBatch, target: ResolvedTarget):
   const paras = cellDirectParagraphs(cell)
   if (paras.length === 0) return ensureCellHasParagraph(cell, doc)
   const existingIndex = paras.findIndex((para) => normalizeLayoutMarker(paragraphDirectText(para)) === '<기존화면>')
-  if (existingIndex < 0) return paras[0]
+  if (existingIndex < 0) {
+    const reusable = [...paras].reverse().find((para) => paragraphHasPicture(para) && paragraphDirectText(para).trim() === '')
+    if (reusable) return reusable
+    const first = paras[0]
+    if (paragraphDirectText(first).trim() === '' && !paragraphHasPicture(first)) return first
+    const created = createEmptyCellParagraph(first, doc)
+    insertAfter(paras[paras.length - 1], created)
+    sessionFor(batch, target.sectionPath).dirty = true
+    return created
+  }
   const after = paras[existingIndex + 1]
   if (after && paragraphHasPicture(after)) return after
   if (after && paragraphDirectText(after).trim() === '' && !paragraphHasPicture(after) && normalizeLayoutMarker(paragraphDirectText(after)) !== '<변경화면>') {
@@ -1356,6 +1365,47 @@ function resolveImageTargetParagraph(batch: PatchBatch, target: ResolvedTarget):
   insertAfter(paras[existingIndex], created)
   sessionFor(batch, target.sectionPath).dirty = true
   return created
+}
+
+function paragraphPictureIds(para: XmlElement): string[] {
+  return descendants(para, 'img')
+    .filter((img) => ancestor(img, 'p') === para)
+    .map((img) => attr(img, 'binaryItemIDRef'))
+    .filter(Boolean)
+}
+
+function countBinaryRefs(batch: PatchBatch, itemId: string): number {
+  let count = 0
+  for (const section of batch.pkg.sectionPaths()) {
+    const xml = liveSectionXml(batch, section)
+    for (const match of xml.matchAll(/binaryItemIDRef="([^"]+)"/g)) {
+      if (match[1] === itemId) count += 1
+    }
+  }
+  return count
+}
+
+function manifestHref(hpf: string, itemId: string): string | null {
+  const item = new RegExp(`<opf:item\\b[^>]*\\bid="${itemId}"[^>]*>`).exec(hpf)?.[0]
+  if (!item) return null
+  return /\bhref="([^"]+)"/.exec(item)?.[1] ?? null
+}
+
+function removeUnusedBinary(batch: PatchBatch, itemId: string): void {
+  if (!itemId || countBinaryRefs(batch, itemId) > 0) return
+  const hpf = batch.pkg.getText('Contents/content.hpf')
+  const href = manifestHref(hpf, itemId)
+  const nextHpf = hpf.replace(new RegExp(`<opf:item\\b[^>]*\\bid="${itemId}"[^>]*/>`), '')
+  if (nextHpf !== hpf) batch.pkg.setData('Contents/content.hpf', nextHpf)
+  if (href) batch.pkg.remove(href)
+}
+
+function removeParagraphPictures(para: XmlElement): string[] {
+  const ids = paragraphPictureIds(para)
+  for (const pic of descendants(para, 'pic').filter((node) => ancestor(node, 'p') === para)) {
+    pic.parentNode?.removeChild(pic)
+  }
+  return ids
 }
 
 function cellParagraphLines(cell: XmlElement): string[] {
@@ -1650,7 +1700,9 @@ function applyInsertImage(batch: PatchBatch, target: ResolvedTarget, op: Extract
   if (!isElement(pic)) throw new PatchError('hp:pic 생성에 실패했습니다.')
   const run = directRuns(para)[0]
   if (!run) throw new PatchError('이미지 대상 문단에 hp:run이 없습니다.')
+  const replacedIds = target.cell && paragraphHasPicture(para) ? removeParagraphPictures(para) : []
   run.appendChild(pic)
+  for (const oldId of replacedIds) removeUnusedBinary(batch, oldId)
   if (op.caption) {
     const t = childElements(run, 't')[0]
     if (t) t.textContent = `${t.textContent ?? ''}${sanitizeXmlText(op.caption).replaceAll('\n', ' ')}`

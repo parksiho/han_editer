@@ -1,7 +1,8 @@
 import { nativeImage } from 'electron'
 import { sniffImageMime } from '../shared/hwpx/bindata'
 import { parseMarkerJson, type CaptureMarker } from '../shared/capture/marker-schema'
-import { pixelsToMm, pngSize, renderNumberedPng } from '../shared/capture/png-markers'
+import { pngSize, renderNumberedPng } from '../shared/capture/png-markers'
+import { captureDisplaySizeMm } from '../shared/capture/display-size'
 
 export function toPngBytes(bytes: Buffer, mimeType?: string): Buffer {
   const mime = mimeType || sniffImageMime(bytes)
@@ -23,9 +24,10 @@ export function renderNumberedCapture(original: Buffer, mimeType: string, marker
   if (!parsed.ok) throw new Error(parsed.error)
   const numbered = renderNumberedPng(pngOriginal, parsed.markers)
   const size = pngSize(numbered)
+  const display = captureDisplaySizeMm(size.width, size.height)
   return {
     png: numbered,
-    widthMm: Math.max(20, pixelsToMm(size.width)),
-    heightMm: Math.max(12, pixelsToMm(size.height))
+    widthMm: display.widthMm,
+    heightMm: display.heightMm
   }
 }

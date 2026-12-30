@@ -54,6 +54,13 @@ export class HwpxPackage {
     return this.entries.map((e) => e.name)
   }
 
+  remove(name: string): boolean {
+    const index = this.entries.findIndex((entry) => entry.name === name)
+    if (index < 0) return false
+    this.entries.splice(index, 1)
+    return true
+  }
+
   sha256(name: string): string {
     const entry = this.get(name)
     if (!entry) throw new Error(`ZIP 엔트리가 없습니다: ${name}`)

@@ -3,6 +3,7 @@ import type { CaptureMarker } from '../../shared/capture/marker-schema'
 import { nextMarkerNumber, renumberMarkers } from '../../shared/capture/marker-schema'
 import { matchMarkersToDescription } from '../../shared/capture/description-check'
 import { clientPointToImageRatio } from '../../shared/capture/preview-coords'
+import { captureVisionGuide } from '../../shared/capture/vision-guide'
 
 export interface CaptureNumberingSession {
   sourceLabel: string
@@ -12,6 +13,7 @@ export interface CaptureNumberingSession {
   targetNodeId: string
   descriptionText: string
   vision: boolean
+  visionConfirmed: boolean
   notice: string
   markers: CaptureMarker[]
 }
@@ -68,11 +70,9 @@ export function CaptureNumberingModal({ session, busy, onChange, onCancel, onCon
       <div className="modal capture-modal">
         <h3>화면 캡처 번호 표시</h3>
         <p className="muted">{session.sourceLabel}</p>
-        <p className="muted">
-          {session.vision
-            ? '비전 모델이 제안한 번호입니다. 미리보기에서 옮기거나 지운 뒤 확인하면 칸에 넣습니다.'
-            : '비전 기능이 없는 모델입니다. 미리보기를 눌러 마커를 직접 찍으십시오.'}
-        </p>
+        {captureVisionGuide(session.vision, session.visionConfirmed) && (
+          <p className="muted">{captureVisionGuide(session.vision, session.visionConfirmed)}</p>
+        )}
         {session.notice && <p className="muted">{session.notice}</p>}
         <div className="capture-preview">
           <div className="capture-preview-stage" onClick={addMarker}>
