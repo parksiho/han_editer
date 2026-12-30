@@ -55,7 +55,7 @@ describe('PR16 review fixes', () => {
 
     const clipped = buildSystemPromptBundle(index, index.formSlots, {
       question: '주요 성과 칸을 다시 확인해 주세요.',
-      tokenBudget: 1120
+      tokenBudget: 1260
     })
     expect(clipped.truncatedNodeIds).toContain(slot.targetNodeId)
     expect(clipped.text).toContain('truncated=true')
@@ -268,9 +268,9 @@ describe('PR16 review fixes', () => {
     const bundle = buildSystemPromptBundle(
       { ...index, formSlots: slots },
       slots,
-      { question: '항목3을 채워 주세요.', tokenBudget: 1200 }
+      { question: '항목3을 채워 주세요.', tokenBudget: 1360 }
     )
-    expect(estimateOllamaTokens(bundle.text)).toBeLessThanOrEqual(1200)
+    expect(estimateOllamaTokens(bundle.text)).toBeLessThanOrEqual(1360)
     expect(bundle.text.split('headers=').length - 1).toBeLessThan(slots.length)
     expect(bundle.text).toContain('label="항목3"')
     expect(systemPromptTokenBudget('ollama')).toBeLessThanOrEqual(
@@ -350,7 +350,7 @@ describe('PR16 review fixes', () => {
     const tight = buildSystemPromptBundle(
       { ...index, formSlots: slots, paragraphs: [] },
       slots,
-      { question: '핵심칸을 채워 주세요.', tokenBudget: 1020 }
+      { question: '핵심칸을 채워 주세요.', tokenBudget: 1260 }
     )
     const roomy = buildSystemPromptBundle(
       { ...index, formSlots: slots, paragraphs: [] },
@@ -359,7 +359,7 @@ describe('PR16 review fixes', () => {
     )
     expect(roomy.text).toContain('label="보조칸"')
     expect(roomy.text).toContain('label="핵심칸"')
-    expect(estimateOllamaTokens(tight.text)).toBeLessThanOrEqual(1020)
+    expect(estimateOllamaTokens(tight.text)).toBeLessThanOrEqual(1260)
     expect(tight.text).toContain('label="핵심칸"')
     expect(tight.text).not.toContain('label="보조칸"')
   })

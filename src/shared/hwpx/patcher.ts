@@ -48,7 +48,10 @@ import {
   applyCharPrToParagraph,
   applyParaPrToParagraph,
   findBodyCharPrId,
+  isEmphasisCharPr,
+  isFillGuideCharPr,
   isGuideCell,
+  isGuideCharPr,
   isGuideParagraph,
   isGuideText,
   paragraphCharPrId,
@@ -69,6 +72,8 @@ import {
   validateTextStylePatch
 } from './char-style'
 import { ensureAlignedParaPr, ParaStyleError, readParaAlign, validateAlignment } from './para-style'
+import { isCellLayoutMarker, planFilledCellLines, plannedFilledCellText } from './cell-fill'
+import { sanitizePatchOpWireframes } from '../ai/wireframe'
 import type { Document as XmlDocument, Element as XmlElement } from '@xmldom/xmldom'
 
 export class PatchError extends Error {
@@ -161,7 +166,7 @@ export function normalizePatchOp(raw: PatchOp | Record<string, unknown>): PatchO
     if (!next.targetNodeId && next.anchorNodeId) next.targetNodeId = next.anchorNodeId
     if (!next.position) next.position = 'after'
   }
-  return next
+  return sanitizePatchOpWireframes(next)
 }
 
 function targetNodeId(op: PatchOp): string | null {
@@ -591,7 +596,12 @@ function previewResolvedOp(batch: PatchBatch, op: PatchOp, target: ResolvedTarge
 
   if (op.type === 'fill_table_cell') {
     if (!target.cell) throw new PatchError(`셀을 찾을 수 없습니다: ${op.nodeId ?? op.label ?? ''}`)
-    return { op, nodeId: target.nodeId, before: cellDirectText(target.cell), after: sanitizeXmlText(op.newText) }
+    return {
+      op,
+      nodeId: target.nodeId,
+      before: cellDirectText(target.cell),
+      after: plannedFilledCellText(cellDirectParagraphs(target.cell), sanitizeXmlText(op.newText))
+    }
   }
   if (op.type === 'append_table_row') {
     if (!target.table) throw new PatchError(`표를 찾을 수 없습니다: ${op.tableId}`)
@@ -1229,11 +1239,84 @@ function applyUpdateParagraph(batch: PatchBatch, target: ResolvedTarget, op: Ext
   return { nodeId: op.nodeId, kind: 'modified', before, after: paragraphDirectText(target.para) }
 }
 
+function applyBodyStyleToFilledParagraph(batch: PatchBatch, para: XmlElement, previousText: string): void {
+  if (!isGuideText(previousText)) return
+  const styles = headerStyles(batch.pkg, batch)
+  const bodyId = findBodyCharPrId(styles)
+  if (!bodyId) return
+  for (const run of directRuns(para)) {
+    const style = styles.get(attr(run, 'charPrIDRef'))
+    if (style && (style.bold || style.underline)) continue
+    if (style && isEmphasisCharPr(style) && (style.bold || style.underline)) continue
+    if (!style || isFillGuideCharPr(style) || isGuideCharPr(style)) {
+      run.setAttribute('charPrIDRef', bodyId)
+    }
+  }
+}
+
+function cloneCellParagraph(batch: PatchBatch, source: XmlElement, doc: XmlDocument, previousText: string): XmlElement {
+  const cloned = source.cloneNode(true)
+  if (!isElement(cloned)) throw new PatchError('셀 문단 복제에 실패했습니다.')
+  cloned.setAttribute('id', nextParaId(doc))
+  stripLineseg(cloned)
+  applyBodyStyleToFilledParagraph(batch, cloned, previousText)
+  return cloned
+}
+
+function writeFilledCellParagraphs(
+  batch: PatchBatch,
+  cell: XmlElement,
+  lines: string[],
+  previousText: string
+): void {
+  const doc = cell.ownerDocument
+  if (!doc) throw new PatchError('셀 문서를 확인할 수 없습니다.')
+  const sub = cellSubList(cell)
+  if (!sub) throw new PatchError('셀에 hp:subList가 없습니다.')
+  let paras = cellDirectParagraphs(cell)
+  if (paras.length === 0) paras = [ensureCellHasParagraph(cell, doc)]
+  const template = paras[0]
+  const unused = [...paras]
+  const nextParas: XmlElement[] = []
+
+  for (const line of lines) {
+    const markerIndex = unused.findIndex(
+      (para) => isCellLayoutMarker(line) && paragraphDirectText(para).trim() === line.trim()
+    )
+    if (markerIndex >= 0) {
+      const marker = unused.splice(markerIndex, 1)[0]
+      stripLineseg(marker)
+      nextParas.push(marker)
+      continue
+    }
+    const reuseIndex = unused.findIndex((para) => !isCellLayoutMarker(paragraphDirectText(para)))
+    const para = reuseIndex >= 0 ? unused.splice(reuseIndex, 1)[0] : cloneCellParagraph(batch, template, doc, previousText)
+    if (!para.parentNode) sub.appendChild(para)
+    writeDirectText(para, line)
+    normalizeGuideStyles(batch, para, previousText)
+    applyBodyStyleToFilledParagraph(batch, para, previousText)
+    nextParas.push(para)
+  }
+
+  for (const para of nextParas) sub.appendChild(para)
+  for (const extra of unused) {
+    clearParagraphText(extra)
+    extra.parentNode?.removeChild(extra)
+  }
+  if (cellDirectParagraphs(cell).length === 0) ensureCellHasParagraph(cell, doc)
+}
+
+function cellParagraphLines(cell: XmlElement): string[] {
+  return cellDirectParagraphs(cell).map((para) => paragraphDirectText(para))
+}
+
 function applyFillTableCell(batch: PatchBatch, target: ResolvedTarget, op: Extract<PatchOp, { type: 'fill_table_cell' }>): DocumentChange {
   if (!target.cell) throw new PatchError(`셀을 찾을 수 없습니다: ${op.nodeId ?? target.nodeId}`)
   const cell = target.cell
   const before = cellDirectText(cell)
-  if (before === sanitizeXmlText(op.newText)) {
+  const planned = planFilledCellLines(cellParagraphLines(cell), op.newText)
+  const currentLines = cellParagraphLines(cell)
+  if (currentLines.length === planned.length && currentLines.every((line, index) => line === planned[index])) {
     return { nodeId: target.nodeId, kind: 'modified', before, after: before }
   }
   inheritEmptyCellStyles(cell)
@@ -1243,12 +1326,7 @@ function applyFillTableCell(batch: PatchBatch, target: ResolvedTarget, op: Extra
   const border = attr(cell, 'borderFillIDRef')
   const paras = cellDirectParagraphs(cell)
   if (paras.length === 0) throw new PatchError(`셀에 문단이 없습니다: ${target.nodeId}`)
-  writeDirectText(paras[0], op.newText)
-  normalizeGuideStyles(batch, paras[0], before)
-  for (const extra of paras.slice(1)) {
-    clearParagraphText(extra)
-    extra.parentNode?.removeChild(extra)
-  }
+  writeFilledCellParagraphs(batch, cell, planned, before)
   if (!addr || !span || !sz) throw new PatchError('셀 주소/병합/크기 정보가 없습니다.')
   if (attr(cell, 'borderFillIDRef') !== border) throw new PatchError('borderFillIDRef 가 변경되었습니다.')
   return { nodeId: target.nodeId, kind: 'modified', before, after: cellDirectText(cell) }

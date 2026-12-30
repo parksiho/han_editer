@@ -13,6 +13,7 @@ import {
   TRUNCATED_OVERWRITE_NOTICE
 } from '../../shared/ai/proposal-filter'
 import { dirtyAfterDocumentSavedEvent, shouldClearRendererDirtyAfterSave } from '../../shared/hwpx/save-state'
+import { prepareProposalOps, proposalOpsChanged } from '../../shared/ai/proposal-prepare'
 import { isAllowedOllamaBaseUrl } from '../../shared/ai/ollama-url'
 import { normalizeOllamaInputLimit, OLLAMA_INPUT_LIMIT_OPTIONS } from '../../shared/ai/settings'
 import { isAllowedHttpBaseUrl } from '../../shared/ai/http-url'
@@ -248,6 +249,11 @@ export default function App() {
       setProposalPreviews([])
       return
     }
+    const preparedOps = prepareProposalOps(proposal.ops, index)
+    if (proposalOpsChanged(proposal.ops, preparedOps)) {
+      setProposal({ ...proposal, ops: preparedOps })
+      return
+    }
     setProposalSelected(allSelected(proposal.ops.length))
     const fallback = proposal.ops.map((op) => localProposalPreview(op))
     setProposalPreviews(fallback)
@@ -315,7 +321,7 @@ export default function App() {
         streamedOpsRef.current = [...streamedOpsRef.current, op]
         proposalFromStreamRef.current = true
         setProposal({
-          ops: streamedOpsRef.current,
+          ops: prepareProposalOps(streamedOpsRef.current, indexRef.current),
           raw: c.toolName,
           baseRevision: streamBaseRevisionRef.current,
           blockedOverwriteNodeIds: blockedOverwriteRef.current,
@@ -661,7 +667,7 @@ export default function App() {
       setChat((prev) => {
         const last = prev[prev.length - 1]
         const textOps = extractPatchOpsFromText(last?.content ?? '') as unknown as PatchOp[]
-        const ops = streamedOpsRef.current.length ? streamedOpsRef.current : textOps
+        const ops = prepareProposalOps(streamedOpsRef.current.length ? streamedOpsRef.current : textOps, indexRef.current)
         if (ops.length) {
           if (isProposalStale(streamBaseRevisionRef.current, docRevisionRef.current)) {
             streamedOpsRef.current = []
@@ -1226,8 +1232,8 @@ export default function App() {
                           <div>
                             <div className="muted">{op.type} {preview.nodeId}</div>
                             <div className="proposal-diff">
-                              <div><span className="muted">Before</span> {preview.before || '(없음)'}</div>
-                              <div><span className="muted">After</span> {preview.after || '(삭제)'}</div>
+                              <div className="proposal-diff-text"><span className="muted">Before</span> {preview.before || '(없음)'}</div>
+                              <div className="proposal-diff-text"><span className="muted">After</span> {preview.after || '(삭제)'}</div>
                               <div className="proposal-diff-parts">
                                 {parts.map((part, partIndex) => (
                                   <span key={partIndex} className={part.type === 'delete' ? 'diff-del' : part.type === 'insert' ? 'diff-add' : undefined}>
