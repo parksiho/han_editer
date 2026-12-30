@@ -72,7 +72,7 @@ import {
   validateTextStylePatch
 } from './char-style'
 import { ensureAlignedParaPr, ParaStyleError, readParaAlign, validateAlignment } from './para-style'
-import { isCellLayoutMarker, planFilledCellLines, plannedFilledCellText } from './cell-fill'
+import { isCellLayoutMarker, normalizeLayoutMarker, planFilledCellLines, plannedFilledCellText } from './cell-fill'
 import { sanitizePatchOpWireframes } from '../ai/wireframe'
 import type { Document as XmlDocument, Element as XmlElement } from '@xmldom/xmldom'
 
@@ -1289,7 +1289,9 @@ function writeFilledCellParagraphs(
       nextParas.push(marker)
       continue
     }
-    const reuseIndex = unused.findIndex((para) => !isCellLayoutMarker(paragraphDirectText(para)))
+    const reuseIndex = unused.findIndex(
+      (para) => !isCellLayoutMarker(paragraphDirectText(para)) && !paragraphHasPicture(para)
+    )
     const para = reuseIndex >= 0 ? unused.splice(reuseIndex, 1)[0] : cloneCellParagraph(batch, template, doc, previousText)
     if (!para.parentNode) sub.appendChild(para)
     writeDirectText(para, line)
@@ -1298,12 +1300,62 @@ function writeFilledCellParagraphs(
     nextParas.push(para)
   }
 
+  const pictureParas = unused.filter((para) => paragraphHasPicture(para))
+  for (const picPara of pictureParas) {
+    const index = unused.indexOf(picPara)
+    if (index >= 0) unused.splice(index, 1)
+  }
+  const existingMarkerIndex = nextParas.findIndex(
+    (para) => normalizeLayoutMarker(paragraphDirectText(para)) === '<기존화면>'
+  )
+  if (pictureParas.length > 0) {
+    const insertAt = existingMarkerIndex >= 0 ? existingMarkerIndex + 1 : nextParas.length
+    nextParas.splice(insertAt, 0, ...pictureParas)
+  }
+
   for (const para of nextParas) sub.appendChild(para)
   for (const extra of unused) {
     clearParagraphText(extra)
     extra.parentNode?.removeChild(extra)
   }
   if (cellDirectParagraphs(cell).length === 0) ensureCellHasParagraph(cell, doc)
+}
+
+function paragraphHasPicture(para: XmlElement): boolean {
+  return descendants(para, 'pic').some((pic) => ancestor(pic, 'p') === para)
+}
+
+function createEmptyCellParagraph(template: XmlElement, doc: XmlDocument): XmlElement {
+  const cloned = template.cloneNode(true)
+  if (!isElement(cloned)) throw new PatchError('셀 문단 복제에 실패했습니다.')
+  cloned.setAttribute('id', nextParaId(doc))
+  stripLineseg(cloned)
+  for (const pic of descendants(cloned, 'pic')) pic.parentNode?.removeChild(pic)
+  for (const t of directTextNodes(cloned)) t.textContent = ''
+  return cloned
+}
+
+function resolveImageTargetParagraph(batch: PatchBatch, target: ResolvedTarget): XmlElement {
+  if (!target.cell) {
+    if (!target.para) throw new PatchError('이미지 대상 문단을 찾을 수 없습니다.')
+    return target.para
+  }
+  const cell = target.cell
+  const doc = cell.ownerDocument
+  if (!doc) throw new PatchError('셀 문서를 확인할 수 없습니다.')
+  const paras = cellDirectParagraphs(cell)
+  if (paras.length === 0) return ensureCellHasParagraph(cell, doc)
+  const existingIndex = paras.findIndex((para) => normalizeLayoutMarker(paragraphDirectText(para)) === '<기존화면>')
+  if (existingIndex < 0) return paras[0]
+  const after = paras[existingIndex + 1]
+  if (after && paragraphHasPicture(after)) return after
+  if (after && paragraphDirectText(after).trim() === '' && !paragraphHasPicture(after) && normalizeLayoutMarker(paragraphDirectText(after)) !== '<변경화면>') {
+    return after
+  }
+  const created = createEmptyCellParagraph(paras[existingIndex], doc)
+  insertAfter(paras[existingIndex], created)
+  sessionFor(batch, target.sectionPath).dirty = true
+  return created
 }
 
 function cellParagraphLines(cell: XmlElement): string[] {
@@ -1574,7 +1626,7 @@ function applyDeleteParagraph(target: ResolvedTarget, op: Extract<PatchOp, { typ
 }
 
 function applyInsertImage(batch: PatchBatch, target: ResolvedTarget, op: Extract<PatchOp, { type: 'insert_image' }>): DocumentChange {
-  const para = target.cell ? cellDirectParagraphs(target.cell)[0] : target.para
+  const para = resolveImageTargetParagraph(batch, target)
   if (!para) throw new PatchError('이미지 대상 문단을 찾을 수 없습니다.')
 
   const ext = mimeToExt(op.mimeType)

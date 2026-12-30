@@ -36,6 +36,11 @@ import { validateOllamaBaseUrl } from '../shared/ai/ollama-url'
 import { mergeAiSettings, normalizeAiSettings } from '../shared/ai/settings'
 import { normalizeOpenAiCompatBaseUrl } from '../shared/ai/http-url'
 import { abortAllInFlight, registerInFlight, unregisterInFlight } from '../shared/ai/inflight'
+import { completeVisionMarkerJson, detectVisionSupport } from '../shared/ai/vision-complete'
+import { parseMarkerJson } from '../shared/capture/marker-schema'
+import { listDocumentCellImages } from '../shared/capture/cell-images'
+import { renderNumberedCapture, toPngBytes } from './capture-numbering'
+import type { CaptureMarker } from '../shared/capture/marker-schema'
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url))
 
@@ -812,6 +817,68 @@ ipcMain.handle('projects:addImage', async (_e, projectId: string, payload: { bas
   return hub().addImage(assertSafeProjectId(projectId), Buffer.from(payload.base64, 'base64'), payload.mimeType, payload.name, payload.source)
 })
 ipcMain.handle('projects:readImage', async (_e, projectId: string, imageId: string) => hub().readImage(assertSafeProjectId(projectId), imageId))
+
+ipcMain.handle('document:listCellImages', async () => {
+  if (!history) return []
+  return listDocumentCellImages(history.current, history.index()).map((image) => ({
+    cellNodeId: image.cellNodeId,
+    labelText: image.labelText,
+    binaryItemId: image.binaryItemId,
+    mimeType: image.mimeType,
+    name: image.name,
+    base64: image.base64
+  }))
+})
+
+ipcMain.handle('capture:visionSupport', async () => {
+  const settings = loadSettings()
+  return detectVisionSupport(settings)
+})
+
+ipcMain.handle('capture:suggestMarkers', async (_e, payload: { base64: string; mimeType: string }) => {
+  const settings = loadSettings()
+  const support = await detectVisionSupport(settings)
+  if (!support.supported) {
+    return { ok: false, vision: false, error: support.reason, markers: [] as CaptureMarker[] }
+  }
+  try {
+    const png = toPngBytes(Buffer.from(payload.base64, 'base64'), payload.mimeType)
+    const keys = loadKeys()
+    const chatgptAccessToken = await chatgptAccessTokenFor(settings)
+    const raw = await completeVisionMarkerJson(
+      settings,
+      keys,
+      { mimeType: 'image/png', base64: png.toString('base64') },
+      { chatgptAccessToken }
+    )
+    const parsed = parseMarkerJson(raw)
+    if (!parsed.ok) return { ok: false, vision: true, error: parsed.error, markers: [] as CaptureMarker[], raw }
+    return { ok: true, vision: true, markers: parsed.markers, raw }
+  } catch (error) {
+    return {
+      ok: false,
+      vision: true,
+      error: error instanceof Error ? error.message : String(error),
+      markers: [] as CaptureMarker[]
+    }
+  }
+})
+
+ipcMain.handle('capture:renderNumbered', async (_e, payload: { base64: string; mimeType: string; markers: CaptureMarker[] }) => {
+  const original = Buffer.from(payload.base64, 'base64')
+  const rendered = renderNumberedCapture(original, payload.mimeType, payload.markers ?? [])
+  return {
+    base64: rendered.png.toString('base64'),
+    mimeType: 'image/png',
+    widthMm: rendered.widthMm,
+    heightMm: rendered.heightMm
+  }
+})
+
+ipcMain.handle('capture:previewPng', async (_e, payload: { base64: string; mimeType: string }) => {
+  const png = toPngBytes(Buffer.from(payload.base64, 'base64'), payload.mimeType)
+  return { base64: png.toString('base64'), mimeType: 'image/png' }
+})
 
 ipcMain.handle('capture:permission', async () => capturePermission())
 ipcMain.handle('capture:openSettings', async () => {
