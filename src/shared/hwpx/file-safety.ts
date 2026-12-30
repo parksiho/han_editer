@@ -37,6 +37,12 @@ export function isFileLockError(error: unknown): boolean {
   return code === 'EBUSY' || code === 'EPERM'
 }
 
+export function isFileExistError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const code = 'code' in error ? String((error as { code?: string }).code ?? '') : ''
+  return code === 'EEXIST'
+}
+
 export function friendlySaveError(error: unknown): Error {
   if (isFileLockError(error)) return new Error(FILE_LOCK_SAVE_ERROR)
   if (error instanceof Error) {
@@ -68,6 +74,33 @@ export function atomicWriteFile(filePath: string, data: Buffer): void {
       }
     }
     throw friendlySaveError(error)
+  }
+}
+
+export function exclusiveCreateFile(filePath: string, data: Buffer): void {
+  mkdirSync(dirname(filePath), { recursive: true })
+  let fd: number | undefined
+  try {
+    fd = openSync(filePath, 'wx')
+    writeSync(fd, data)
+    fsyncSync(fd)
+  } catch (error) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // ignore close failure
+      }
+      fd = undefined
+      try {
+        unlinkSync(filePath)
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+    throw friendlySaveError(error)
+  } finally {
+    if (fd !== undefined) closeSync(fd)
   }
 }
 

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { AiSettings, ChatGptPublicStatus, DocumentChange, DocumentIndex, OpenDocumentResult, OpenRouterPublicStatus, PatchOp, PatchPreview, ProjectMeta, PromptTemplate } from '../../shared/types'
-import { BUILTIN_PROMPT_PRESET_IDS, DEFAULT_AI_SETTINGS } from '../../shared/types'
+import { BUILTIN_PROMPT_PRESET_IDS, DEFAULT_AI_SETTINGS, HWP_SAVE_DISABLED_NOTICE } from '../../shared/types'
 import { DiffNavigator, highlightColor } from '../../shared/diff/navigator'
 import { locateChangeRects, pageForChange, type PageLayoutSnapshot } from '../../shared/hwpx/change-layout'
 import { allSelected, diffText, filterSelectedOps, localProposalPreview } from '../../shared/diff/text-diff'
@@ -106,6 +106,10 @@ export default function App() {
   const [viewMode, setViewMode] = useState<'page' | 'diff'>('page')
   const [changes, setChanges] = useState<DocumentChange[]>([])
   const navRef = useRef(new DiffNavigator())
+  const openDocRef = useRef<() => Promise<void>>(async () => undefined)
+  const saveDocRef = useRef<() => Promise<void>>(async () => undefined)
+  const saveDocAsRef = useRef<() => Promise<void>>(async () => undefined)
+  const saveDocNewVersionRef = useRef<() => Promise<void>>(async () => undefined)
   const [diffLabel, setDiffLabel] = useState('0 / 0')
   const [activeChange, setActiveChange] = useState<DocumentChange | null>(null)
   const [rightTab, setRightTab] = useState<'chat' | 'refs'>('chat')
@@ -210,6 +214,20 @@ export default function App() {
   useEffect(() => {
     void window.hanEditor.setDirty(dirty)
   }, [dirty])
+
+  useEffect(() => {
+    const stopSaved = window.hanEditor.onDocumentSaved(() => setDirty(false))
+    const stopMenu = window.hanEditor.onMenuCommand((command) => {
+      if (command === 'open') void openDocRef.current()
+      if (command === 'save') void saveDocRef.current()
+      if (command === 'saveAs') void saveDocAsRef.current()
+      if (command === 'saveVersion') void saveDocNewVersionRef.current()
+    })
+    return () => {
+      stopSaved()
+      stopMenu()
+    }
+  }, [])
 
   useLayoutEffect(() => {
     resizeInlineEditor(inlineInputRef.current, inlineEdit)
@@ -395,16 +413,45 @@ export default function App() {
     }
   }
 
+  function applySavedDocument(result: { path: string; fileName: string } | null, message: string) {
+    if (!result) return
+    setDoc((prev) => (prev ? { ...prev, path: result.path, fileName: result.fileName, kind: 'hwpx' } : prev))
+    setDirty(false)
+    setErrorBanner('')
+    setStatus(`${message}: ${result.fileName}`)
+  }
+
   async function saveDoc() {
     try {
-      await window.hanEditor.saveDocument()
-      setDirty(false)
-      setErrorBanner('')
-      setStatus('저장했습니다.')
+      const saved = (await window.hanEditor.saveDocument()) as { path: string; fileName: string }
+      applySavedDocument(saved, '저장했습니다')
     } catch (error) {
       showError(error, '저장하지 못했습니다.')
     }
   }
+
+  async function saveDocAs() {
+    try {
+      const saved = (await window.hanEditor.saveDocumentAs()) as { path: string; fileName: string } | null
+      applySavedDocument(saved, '다른 이름으로 저장했습니다')
+    } catch (error) {
+      showError(error, '다른 이름으로 저장하지 못했습니다.')
+    }
+  }
+
+  async function saveDocNewVersion() {
+    try {
+      const saved = (await window.hanEditor.saveDocumentNewVersion()) as { path: string; fileName: string }
+      applySavedDocument(saved, '새 판을 저장했습니다')
+    } catch (error) {
+      showError(error, '새 판을 저장하지 못했습니다.')
+    }
+  }
+
+  openDocRef.current = openDoc
+  saveDocRef.current = saveDoc
+  saveDocAsRef.current = saveDocAs
+  saveDocNewVersionRef.current = saveDocNewVersion
 
   function syncDiff(nextChanges: DocumentChange[], keepView = false) {
     setChanges(nextChanges)
@@ -878,6 +925,8 @@ export default function App() {
     openrouter: openrouterStatus
   })
   const aiUsageLabel = emptyChatUsageLabel(settings)
+  const canSaveHwpx = Boolean(doc && doc.kind === 'hwpx')
+  const saveDisabledReason = doc?.kind === 'hwp' ? HWP_SAVE_DISABLED_NOTICE : undefined
 
   return (
     <div className="app" onPaste={(e) => {
@@ -885,8 +934,14 @@ export default function App() {
     }}>
       <div className="toolbar">
         <button onClick={() => void openDoc()}>문서 열기</button>
-        <button onClick={() => void saveDoc()} disabled={!doc || doc.kind !== 'hwpx'} className={dirty ? 'dirty' : ''}>
+        <button onClick={() => void saveDoc()} disabled={!canSaveHwpx} className={dirty ? 'dirty' : ''} title={saveDisabledReason}>
           저장{dirty ? ' *' : ''}
+        </button>
+        <button onClick={() => void saveDocAs()} disabled={!canSaveHwpx} title={saveDisabledReason}>
+          다른 이름으로 저장
+        </button>
+        <button onClick={() => void saveDocNewVersion()} disabled={!canSaveHwpx} title={saveDisabledReason}>
+          새 판 저장
         </button>
         <button onClick={() => void undo()} disabled={undoCount === 0}>실행 취소 ({undoCount})</button>
         <button onClick={() => void redo()} disabled={redoCount === 0}>다시 실행 ({redoCount})</button>
@@ -904,6 +959,9 @@ export default function App() {
         </div>
       )}
       {doc?.hwpNotice && <div className="notice">{doc.hwpNotice}</div>}
+      {doc?.kind === 'hwp' && !doc.hwpNotice?.includes(HWP_SAVE_DISABLED_NOTICE) && (
+        <div className="notice">{HWP_SAVE_DISABLED_NOTICE}</div>
+      )}
       <div className="workspace">
         <section className="pane">
           <div className="pane-head">
