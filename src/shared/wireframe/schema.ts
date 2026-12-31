@@ -258,14 +258,30 @@ function readField(value: unknown, cardIndex: number, fieldIndex: number, screen
   return field
 }
 
+function normalizeButtonCard(value: Record<string, unknown>, index: number, screenName: string): Record<string, unknown> | WireframeParseFailure {
+  if (value.type !== 'button') return value
+  const hasTitle = Object.prototype.hasOwnProperty.call(value, 'title')
+  const hasLabel = Object.prototype.hasOwnProperty.call(value, 'label')
+  if (hasTitle && hasLabel) {
+    return fail(`${screenName} 카드 ${index + 1} 버튼에 title과 label을 함께 쓸 수 없습니다.`)
+  }
+  if (!hasTitle && hasLabel) {
+    const { label, ...rest } = value
+    return { ...rest, title: label }
+  }
+  return value
+}
+
 function readCard(value: unknown, index: number, screenName: string, grid: WireframeGrid): WireframeCard | WireframeParseFailure {
   if (!isRecord(value)) return fail(`${screenName} 카드 ${index + 1}이 객체가 아닙니다.`)
-  if (extraKeys(value, CARD_KEYS)) return fail(`${screenName} 카드 ${index + 1}에 허용되지 않은 필드가 있습니다.`)
-  if (typeof value.type !== 'string' || !WIREFRAME_CARD_TYPES.includes(value.type as WireframeCardType)) {
+  const normalized = normalizeButtonCard(value, index, screenName)
+  if (isFailure(normalized)) return normalized
+  if (extraKeys(normalized, CARD_KEYS)) return fail(`${screenName} 카드 ${index + 1}에 허용되지 않은 필드가 있습니다.`)
+  if (typeof normalized.type !== 'string' || !WIREFRAME_CARD_TYPES.includes(normalized.type as WireframeCardType)) {
     return fail(`${screenName} 카드 ${index + 1}의 부품 종류가 허용 목록에 없습니다.`)
   }
-  const type = value.type as WireframeCardType
-  const title = readLabel(value.title, `${screenName} 카드 ${index + 1} 제목`, WIREFRAME_TITLE_MAX)
+  const type = normalized.type as WireframeCardType
+  const title = readLabel(normalized.title, `${screenName} 카드 ${index + 1} 제목`, WIREFRAME_TITLE_MAX)
   if (isFailure(title)) return title
   const col = readInt(value.col, `${screenName} 카드 ${index + 1} 열`, 0, grid.cols - 1)
   if (isFailure(col)) return col

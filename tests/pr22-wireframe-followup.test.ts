@@ -8,12 +8,14 @@ import {
 } from '../src/shared/wireframe/chrome'
 import {
   completeWireframeJson,
+  isWireframeOllamaRetryable400,
   isWireframeOutputLimitError,
   sanitizeWireframeValidationFeedback,
   WIREFRAME_FALLBACK_OUTPUT_TOKENS,
   WIREFRAME_MAX_ATTEMPTS,
   WIREFRAME_MAX_OUTPUT_TOKENS
 } from '../src/shared/wireframe/complete'
+import { WIREFRAME_SUGGEST_PROMPT } from '../src/shared/wireframe/prompt'
 import { sampleLoginWireframeDocument, sampleWireframeDocument } from '../src/shared/wireframe/sample'
 import { parseWireframeJson, validateWireframeDocument } from '../src/shared/wireframe/schema'
 import { renderWireframeSvg } from '../src/shared/wireframe/svg'
@@ -60,6 +62,57 @@ describe('wireframe follow-up chrome, link, and retries', () => {
     expect(kept.changed.sidebar).toBeUndefined()
     expect(kept.changed.topBar).toBeUndefined()
     expect(renderWireframeSvg(kept.changed)).not.toContain('사용자명')
+
+    const loginHistory: WireframeScreen = {
+      title: '로그인 이력 조회',
+      grid: { cols: 1, rows: 2 },
+      cards: [
+        { type: 'query', title: '조회조건', col: 0, row: 0, colSpan: 1, rowSpan: 1, items: ['기간'] },
+        { type: 'table', title: '이력', col: 0, row: 1, colSpan: 1, rowSpan: 1, headers: ['시간'], rows: [['-']] }
+      ]
+    }
+    expect(isStandaloneWireframeScreen(loginHistory)).toBe(false)
+    expect(isBusinessWireframeScreen(loginHistory)).toBe(true)
+    const historyFilled = applyDefaultWireframeChrome({ existing: loginHistory, changed: loginHistory })
+    expect(wireframeScreenHasChrome(historyFilled.changed)).toBe(true)
+    expect(renderWireframeSvg(historyFilled.changed)).toContain('사용자명')
+  })
+
+  it('normalizes a button card label to title and rejects a button that has both', () => {
+    const query = {
+      existing: {
+        title: '로그인 이력 조회',
+        grid: { cols: 1, rows: 2 },
+        cards: [
+          { type: 'query', title: '조회조건', col: 0, row: 0, colSpan: 1, rowSpan: 1, items: ['기간'] },
+          { type: 'button', label: '조회', col: 0, row: 1, colSpan: 1, rowSpan: 1 }
+        ]
+      },
+      changed: {
+        title: '로그인 이력 조회',
+        grid: { cols: 1, rows: 2 },
+        cards: [
+          { type: 'query', title: '조회조건', col: 0, row: 0, colSpan: 1, rowSpan: 1, items: ['기간'] },
+          { type: 'button', label: '조회', col: 0, row: 1, colSpan: 1, rowSpan: 1 }
+        ]
+      }
+    }
+    const parsed = validateWireframeDocument(query)
+    expect(parsed.ok).toBe(true)
+    if (parsed.ok) {
+      expect(parsed.document.changed.cards[1].title).toBe('조회')
+      expect(parsed.document.changed.cards[1]).not.toHaveProperty('label')
+    }
+
+    const both = structuredClone(query)
+    ;(both.changed.cards[1] as { title?: string }).title = '조회'
+    const rejected = validateWireframeDocument(both)
+    expect(rejected.ok).toBe(false)
+    if (!rejected.ok) expect(rejected.error).toContain('title과 label')
+
+    expect(WIREFRAME_SUGGEST_PROMPT).toContain('버튼 카드는 title')
+    expect(WIREFRAME_SUGGEST_PROMPT).toContain('"type":"button","title":"조회"')
+    expect(WIREFRAME_SUGGEST_PROMPT).toContain('kpi·표·그래프·진행 막대·조회조건 카드가 하나라도 있으면 업무 화면')
   })
 
   it('accepts link parts, rejects HTML link labels, and draws underlined text instead of a button', () => {
@@ -114,7 +167,7 @@ describe('wireframe 400 retry variants', () => {
       if (!String(input).endsWith('/api/chat')) return new Response('{}', { status: 404 })
       calls += 1
       bodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
-      if (calls === 1) return new Response('invalid format', { status: 400 })
+      if (calls === 1) return new Response('unknown option think', { status: 400 })
       if (calls === 2) return new Response('num_predict exceeds maximum', { status: 400 })
       return new Response(JSON.stringify({ message: { content: JSON.stringify(sampleWireframeDocument()) }, done: true, done_reason: 'stop' }), { status: 200 })
     }) as typeof fetch
@@ -127,6 +180,19 @@ describe('wireframe 400 retry variants', () => {
     expect((bodies[1]?.options as { num_predict?: number }).num_predict).toBe(WIREFRAME_MAX_OUTPUT_TOKENS)
     expect(bodies[2]?.think).toBeUndefined()
     expect((bodies[2]?.options as { num_predict?: number }).num_predict).toBe(WIREFRAME_FALLBACK_OUTPUT_TOKENS)
+  })
+
+  it('does not retry an Ollama 400 that is not about think or output limit', async () => {
+    let calls = 0
+    globalThis.fetch = vi.fn(async (input) => {
+      if (!String(input).endsWith('/api/chat')) return new Response('{}', { status: 404 })
+      calls += 1
+      return new Response('model not found', { status: 400 })
+    }) as typeof fetch
+
+    const result = await completeWireframeJson(ollamaSettings(), {}, '대시보드')
+    expect(result.ok).toBe(false)
+    expect(calls).toBe(1)
   })
 
   it('lowers OpenAI max_tokens after a 400 output-limit error and keeps the attempt cap', async () => {
@@ -155,8 +221,32 @@ describe('wireframe 400 retry variants', () => {
 
   it('detects output-limit 400 bodies', () => {
     expect(isWireframeOutputLimitError(400, 'max_tokens is too large')).toBe(true)
+    expect(isWireframeOutputLimitError(400, 'max_output_tokens is too large')).toBe(true)
+    expect(isWireframeOutputLimitError(400, 'max output tokens exceeded')).toBe(true)
     expect(isWireframeOutputLimitError(400, 'invalid format')).toBe(false)
+    expect(isWireframeOutputLimitError(400, 'context length exceeded')).toBe(false)
+    expect(isWireframeOutputLimitError(400, 'rate limit exceeded')).toBe(false)
     expect(isWireframeOutputLimitError(500, 'max_tokens is too large')).toBe(false)
+    expect(isWireframeOllamaRetryable400(400, 'unknown option think')).toBe(true)
+    expect(isWireframeOllamaRetryable400(400, 'num_predict exceeds maximum')).toBe(true)
+    expect(isWireframeOllamaRetryable400(400, 'model not found')).toBe(false)
+  })
+
+  it('does not lower the output limit for context length or rate limit 400 errors', async () => {
+    for (const message of ['context length exceeded', 'rate limit exceeded']) {
+      let calls = 0
+      globalThis.fetch = vi.fn(async () => {
+        calls += 1
+        return new Response(JSON.stringify({ error: { message } }), { status: 400 })
+      }) as typeof fetch
+      const result = await completeWireframeJson(
+        { ...DEFAULT_AI_SETTINGS, provider: 'openai', openaiModel: 'gpt-4o-mini' },
+        { openai: 'test-key' },
+        '대시보드'
+      )
+      expect(result.ok).toBe(false)
+      expect(calls).toBe(1)
+    }
   })
 
   it('still fills chrome after a successful model response that omitted the frame', async () => {

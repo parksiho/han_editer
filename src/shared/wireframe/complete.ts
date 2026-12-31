@@ -92,7 +92,20 @@ async function readJson(response: Response): Promise<Record<string, unknown>> {
 
 export function isWireframeOutputLimitError(status: number, body: string): boolean {
   if (status !== 400) return false
-  return /num_predict|max_tokens|max_output_tokens|maxOutputTokens|output.?limit|maximum.{0,24}token|too many tokens|context length|token limit|exceed/i.test(body)
+  return /max_tokens|max_output_tokens|maxOutputTokens|max[\s_-]*output/i.test(body)
+}
+
+export function isWireframeOllamaThinkError(body: string): boolean {
+  return /think/i.test(body)
+}
+
+export function isWireframeOllamaOutputLimitError(body: string): boolean {
+  return /num_predict|max_tokens|max_output_tokens|maxOutputTokens|max[\s_-]*output|output[\s_-]*limit/i.test(body)
+}
+
+export function isWireframeOllamaRetryable400(status: number, body: string): boolean {
+  if (status !== 400) return false
+  return isWireframeOllamaThinkError(body) || isWireframeOllamaOutputLimitError(body)
 }
 
 async function readErrorText(response: Response): Promise<string> {
@@ -125,7 +138,10 @@ async function completeOllama(settings: AiSettings, messages: ChatMessage[], sig
   })
   if (!response.ok && response.status === 400) {
     const firstError = await readErrorText(response)
-    const limitHit = isWireframeOutputLimitError(400, firstError)
+    if (!isWireframeOllamaRetryable400(400, firstError)) {
+      throw new Error(`Ollama 와이어프레임 요청이 실패했습니다. (${response.status})`)
+    }
+    const limitHit = isWireframeOllamaOutputLimitError(firstError)
     response = await post({
       model,
       stream: false,
@@ -135,7 +151,7 @@ async function completeOllama(settings: AiSettings, messages: ChatMessage[], sig
     })
     if (!response.ok && response.status === 400) {
       const secondError = await readErrorText(response)
-      if (!limitHit && isWireframeOutputLimitError(400, secondError)) {
+      if (!limitHit && isWireframeOllamaOutputLimitError(secondError)) {
         response = await post({
           model,
           stream: false,

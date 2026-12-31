@@ -18,9 +18,11 @@ export const DEFAULT_WIREFRAME_TOPBAR: WireframeTopBar = {
 }
 
 export function isStandaloneWireframeScreen(screen: WireframeScreen): boolean {
-  if (/로그인|login/i.test(screen.title)) return true
   if (screen.cards.some((card) => WIREFRAME_BUSINESS_CARD_TYPES.includes(card.type))) return false
-  return screen.cards.length > 0 && screen.cards.every((card) => WIREFRAME_FORM_CARD_TYPES.includes(card.type))
+  const formOnly = screen.cards.length > 0 && screen.cards.every((card) => WIREFRAME_FORM_CARD_TYPES.includes(card.type))
+  if (!formOnly) return false
+  // Title is only an auxiliary signal after the screen is already form-only.
+  return /로그인|login/i.test(screen.title) || formOnly
 }
 
 export function isBusinessWireframeScreen(screen: WireframeScreen): boolean {
