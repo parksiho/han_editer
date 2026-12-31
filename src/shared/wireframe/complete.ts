@@ -104,9 +104,13 @@ export function isWireframeOllamaOutputLimitError(body: string): boolean {
   return /num_predict|max_tokens|max_output_tokens|maxOutputTokens|max[\s_-]*output|output[\s_-]*limit/i.test(body)
 }
 
+export function isWireframeOllamaSchemaError(body: string): boolean {
+  return /invalid format|invalid schema|json[_ -]?schema|schema/i.test(body)
+}
+
 export function isWireframeOllamaRetryable400(status: number, body: string): boolean {
   if (status !== 400) return false
-  return isWireframeOllamaThinkError(body) || isWireframeOllamaOutputLimitError(body)
+  return isWireframeOllamaThinkError(body) || isWireframeOllamaOutputLimitError(body) || isWireframeOllamaSchemaError(body)
 }
 
 async function readErrorText(response: Response): Promise<string> {

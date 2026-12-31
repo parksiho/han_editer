@@ -140,7 +140,7 @@ function drawTable(card: WireframeCard, x: number, y: number, w: number, h: numb
   const tableY = y + 26
   const tableW = w - 12
   const tableH = h - 32
-  const rowH = Math.max(12, tableH / (rows.length + 1))
+  const rowH = Math.min(24, Math.max(12, tableH / (rows.length + 1)))
   const colW = tableW / headers.length
   const parts = [rect(tableX, tableY, tableW, Math.min(tableH, rowH * (rows.length + 1)), '#fff', '#bdbdbd')]
   headers.forEach((header, index) => {

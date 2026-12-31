@@ -32,7 +32,7 @@ export function WireframePreviewModal({ session, busy, onChange, onCancel, onCon
   const svg = parsed.ok ? renderWireframeSvg(screen) : ''
   const [previewUrl, setPreviewUrl] = useState('')
   const match = useMemo(
-    () => matchMarkersToDescription(wireframeDescriptionMarkers(session.document), session.descriptionText),
+    () => matchMarkersToDescription(wireframeDescriptionMarkers(session.document), session.descriptionText, { checkNames: true }),
     [session.document, session.descriptionText]
   )
 
@@ -184,7 +184,7 @@ export function WireframePreviewModal({ session, busy, onChange, onCancel, onCon
           ))}
         </div>
         {match.ok ? (
-          <p className="ok-text">주요 항목 설명 번호 줄과 와이어프레임 번호의 개수·순서가 같습니다.</p>
+          <p className="ok-text">주요 항목 설명 번호 줄과 와이어프레임 번호·항목 이름이 맞습니다.</p>
         ) : (
           <div className="capture-mismatch">
             <strong>번호-설명 불일치</strong>

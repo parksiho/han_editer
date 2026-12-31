@@ -17,7 +17,9 @@ import {
 } from '../src/shared/wireframe/complete'
 import { WIREFRAME_SUGGEST_PROMPT } from '../src/shared/wireframe/prompt'
 import { sampleLoginWireframeDocument, sampleWireframeDocument } from '../src/shared/wireframe/sample'
-import { normalizeWireframeDocument, screenHasDuplicateQueryButton } from '../src/shared/wireframe/normalize'
+import { matchMarkersToDescription } from '../src/shared/capture/description-check'
+import { normalizeWireframeDocument, normalizeWireframeScreen, queryItemsContainSearchAction, screenHasDuplicateQueryButton } from '../src/shared/wireframe/normalize'
+import { wireframeDescriptionMarkers } from '../src/shared/wireframe/schema'
 import { parseWireframeJson, validateWireframeDocument } from '../src/shared/wireframe/schema'
 import { layoutWireframeCards, renderWireframeSvg } from '../src/shared/wireframe/svg'
 import type { WireframeDocument, WireframeScreen } from '../src/shared/wireframe/schema'
@@ -146,6 +148,82 @@ describe('wireframe follow-up chrome, link, and retries', () => {
     expect(svg.match(/>조회</g)?.length).toBe(1)
   })
 
+  it('keeps original numbers when nothing was removed and closes gaps by original n order after a removal', () => {
+    const kept: WireframeScreen = {
+      title: '로그인 이력 조회',
+      grid: { cols: 1, rows: 3 },
+      cards: [
+        { type: 'query', n: 1, title: '조회조건', col: 0, row: 0, colSpan: 1, rowSpan: 1, items: ['기간'] },
+        { type: 'button', n: 3, title: '엑셀', col: 0, row: 1, colSpan: 1, rowSpan: 1 },
+        { type: 'table', n: 2, title: '이력', col: 0, row: 2, colSpan: 1, rowSpan: 1, headers: ['시간'], rows: [['-']] }
+      ]
+    }
+    expect(normalizeWireframeScreen(kept).cards.map((card) => card.n)).toEqual([1, 3, 2])
+
+    const withDuplicate: WireframeScreen = {
+      ...kept,
+      cards: [
+        { type: 'query', n: 1, title: '조회조건', col: 0, row: 0, colSpan: 1, rowSpan: 1, items: ['기간'] },
+        { type: 'button', n: 2, title: '조회', col: 0, row: 1, colSpan: 1, rowSpan: 1 },
+        { type: 'button', n: 4, title: '엑셀', col: 0, row: 2, colSpan: 1, rowSpan: 1 },
+        { type: 'table', n: 3, title: '이력', col: 0, row: 3, colSpan: 1, rowSpan: 1, headers: ['시간'], rows: [['-']] }
+      ],
+      grid: { cols: 1, rows: 4 }
+    }
+    expect(normalizeWireframeScreen(withDuplicate).cards.map((card) => [card.title, card.n])).toEqual([
+      ['조회조건', 1],
+      ['엑셀', 3],
+      ['이력', 2]
+    ])
+  })
+
+  it('fills missing numbers on the changed screen only', () => {
+    const bare = (title: string): WireframeScreen => ({
+      title,
+      grid: { cols: 1, rows: 2 },
+      cards: [
+        { type: 'query', title: '조회조건', col: 0, row: 0, colSpan: 1, rowSpan: 1, items: ['기간', '조회', '검색', 'Search'] },
+        { type: 'table', n: 2, title: '이력', col: 0, row: 1, colSpan: 1, rowSpan: 1, headers: ['시간'], rows: [['-']] }
+      ]
+    })
+    const normalized = normalizeWireframeDocument({ existing: bare('기존'), changed: bare('변경') })
+    expect(normalized.existing.cards.map((card) => card.n)).toEqual([undefined, 2])
+    expect(normalized.changed.cards.map((card) => card.n)).toEqual([1, 2])
+    expect(queryItemsContainSearchAction(normalized.changed)).toBe(false)
+    expect(normalized.changed.cards[0].items).toEqual(['기간'])
+    expect(renderWireframeSvg(normalized.existing)).not.toContain('>1</text>')
+    expect(renderWireframeSvg(normalized.changed)).toContain('>1</text>')
+  })
+
+  it('warns when card titles and description item names do not roughly match, without treating capture checks as name checks', () => {
+    const markers = [
+      { n: 1, x: 0, y: 0, name: '조회조건' },
+      { n: 2, x: 0, y: 0, name: '이력' }
+    ]
+    const matched = matchMarkersToDescription(markers, '① 조회조건: 기간을 고름\n② 이력 목록: 로그인 이력을 보여 줌', { checkNames: true })
+    expect(matched.ok).toBe(true)
+    const mismatched = matchMarkersToDescription(markers, '① 요약 지표\n② 동별 현황', { checkNames: true })
+    expect(mismatched.ok).toBe(false)
+    expect(mismatched.issues.some((issue) => issue.includes('대략 맞지 않습니다'))).toBe(true)
+    expect(matchMarkersToDescription(markers, '① 요약 지표\n② 동별 현황').ok).toBe(true)
+    expect(wireframeDescriptionMarkers({
+      existing: { title: '기존', grid: { cols: 1, rows: 1 }, cards: [{ type: 'table', title: '이력', col: 0, row: 0, colSpan: 1, rowSpan: 1, headers: ['시간'], rows: [['-']] }] },
+      changed: { title: '변경', grid: { cols: 1, rows: 1 }, cards: [{ type: 'table', n: 1, title: '이력', col: 0, row: 0, colSpan: 1, rowSpan: 1, headers: ['시간'], rows: [['-']] }] }
+    })[0].name).toBe('이력')
+  })
+
+  it('caps table row height and leaves leftover card space empty', () => {
+    const screen: WireframeScreen = {
+      title: '목록',
+      grid: { cols: 1, rows: 1 },
+      cards: [{ type: 'table', n: 1, title: '이력', col: 0, row: 0, colSpan: 1, rowSpan: 1, headers: ['시간'], rows: [['-']] }]
+    }
+    const svg = renderWireframeSvg(screen)
+    const rowHeights = [...svg.matchAll(/<rect x="[^"]+" y="[^"]+" width="[^"]+" height="([^"]+)" fill="#ececec"/g)].map((match) => Number(match[1]))
+    expect(rowHeights.length).toBeGreaterThan(0)
+    expect(Math.max(...rowHeights)).toBeLessThanOrEqual(24)
+  })
+
   it('accepts link parts, rejects HTML link labels, and draws underlined text instead of a button', () => {
     const login = sampleLoginWireframeDocument()
     expect(validateWireframeDocument(login).ok).toBe(true)
@@ -213,6 +291,24 @@ describe('wireframe 400 retry variants', () => {
     expect((bodies[2]?.options as { num_predict?: number }).num_predict).toBe(WIREFRAME_FALLBACK_OUTPUT_TOKENS)
   })
 
+  it('retries an Ollama schema 400 with format json and still stops on model not found', async () => {
+    const bodies: Array<Record<string, unknown>> = []
+    let calls = 0
+    globalThis.fetch = vi.fn(async (input, init) => {
+      if (!String(input).endsWith('/api/chat')) return new Response('{}', { status: 404 })
+      calls += 1
+      bodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      if (calls === 1) return new Response('invalid format', { status: 400 })
+      return new Response(JSON.stringify({ message: { content: JSON.stringify(sampleWireframeDocument()) }, done: true, done_reason: 'stop' }), { status: 200 })
+    }) as typeof fetch
+
+    const result = await completeWireframeJson(ollamaSettings(), {}, '대시보드')
+    expect(result.ok).toBe(true)
+    expect(calls).toBe(2)
+    expect(bodies[1]?.format).toBe('json')
+    expect(bodies[1]?.think).toBeUndefined()
+  })
+
   it('does not retry an Ollama 400 that is not about think or output limit', async () => {
     let calls = 0
     globalThis.fetch = vi.fn(async (input) => {
@@ -260,6 +356,7 @@ describe('wireframe 400 retry variants', () => {
     expect(isWireframeOutputLimitError(500, 'max_tokens is too large')).toBe(false)
     expect(isWireframeOllamaRetryable400(400, 'unknown option think')).toBe(true)
     expect(isWireframeOllamaRetryable400(400, 'num_predict exceeds maximum')).toBe(true)
+    expect(isWireframeOllamaRetryable400(400, 'invalid format')).toBe(true)
     expect(isWireframeOllamaRetryable400(400, 'model not found')).toBe(false)
   })
 

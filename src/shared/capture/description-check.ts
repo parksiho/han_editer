@@ -40,7 +40,25 @@ export function parseNumberedDescriptionLines(text: string): NumberedDescription
   return out
 }
 
-export function matchMarkersToDescription(markers: CaptureMarker[], descriptionText: string): DescriptionMatchResult {
+function normalizeItemName(text: string): string {
+  return text
+    .split(/[:：(\[]/)[0]
+    .toLowerCase()
+    .replace(/[\s·・,./_-]+/g, '')
+}
+
+export function descriptionItemRoughlyMatches(cardTitle: string, descriptionText: string): boolean {
+  const title = normalizeItemName(cardTitle)
+  const item = normalizeItemName(descriptionText)
+  if (!title || !item) return false
+  return title.includes(item) || item.includes(title)
+}
+
+export function matchMarkersToDescription(
+  markers: CaptureMarker[],
+  descriptionText: string,
+  options?: { checkNames?: boolean }
+): DescriptionMatchResult {
   const descriptionLines = parseNumberedDescriptionLines(descriptionText)
   const issues: string[] = []
   const markerCount = markers.length
@@ -75,6 +93,17 @@ export function matchMarkersToDescription(markers: CaptureMarker[], descriptionT
           issues.push('번호 순서가 이미지 마커와 설명 줄에서 일치하지 않습니다.')
         }
         break
+      }
+    }
+  }
+
+  if (options?.checkNames) {
+    const byNumber = new Map(descriptionLines.map((line) => [line.n, line]))
+    for (const marker of markers) {
+      const line = byNumber.get(marker.n)
+      if (!line) continue
+      if (!descriptionItemRoughlyMatches(marker.name, line.text)) {
+        issues.push(`번호 ${marker.n} 카드 제목 "${marker.name}"과 설명 항목 "${line.text}"이 대략 맞지 않습니다.`)
       }
     }
   }
