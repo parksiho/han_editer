@@ -41,6 +41,8 @@ import { parseMarkerJson } from '../shared/capture/marker-schema'
 import { listDocumentCellImages } from '../shared/capture/cell-images'
 import { renderNumberedCapture, toPngBytes } from './capture-numbering'
 import type { CaptureMarker } from '../shared/capture/marker-schema'
+import { completeWireframeJson } from '../shared/wireframe/complete'
+import { sampleWireframeDocument } from '../shared/wireframe/sample'
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url))
 
@@ -878,6 +880,32 @@ ipcMain.handle('capture:renderNumbered', async (_e, payload: { base64: string; m
 ipcMain.handle('capture:previewPng', async (_e, payload: { base64: string; mimeType: string }) => {
   const png = toPngBytes(Buffer.from(payload.base64, 'base64'), payload.mimeType)
   return { base64: png.toString('base64'), mimeType: 'image/png' }
+})
+
+ipcMain.handle('wireframe:suggest', async (_e, payload: { projectId?: string }) => {
+  const fallback = sampleWireframeDocument()
+  const settings = loadSettings()
+  const keys = loadKeys()
+  try {
+    const chatgptAccessToken = await chatgptAccessTokenFor(settings)
+    const parts: string[] = []
+    if (history) {
+      const slots = history.index().formSlots.slice(0, 40).map((slot) => `${slot.labelText}: ${slot.currentText || '(빈 칸)'}`)
+      parts.push(`서식 칸:\n${slots.join('\n')}`)
+    }
+    if (payload.projectId) parts.push(hub().enabledContext(assertSafeProjectId(payload.projectId)))
+    const result = await completeWireframeJson(settings, keys as ProviderKeys, parts.filter((part) => part.trim()).join('\n\n'), { chatgptAccessToken })
+    if (!result.ok) {
+      return { ok: false, error: result.error, reason: result.reason, document: fallback, raw: result.raw }
+    }
+    return { ok: true, document: result.document, raw: result.raw }
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+      document: fallback
+    }
+  }
 })
 
 ipcMain.handle('capture:permission', async () => capturePermission())

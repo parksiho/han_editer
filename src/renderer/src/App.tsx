@@ -36,8 +36,14 @@ import {
 } from '../../shared/hwpx/direct-edit'
 import { REFERENCE_FILE_FORMAT_HINT } from '../../shared/refs/allowed-formats'
 import { CaptureNumberingModal, type CaptureNumberingSession } from './CaptureNumbering'
+import { WireframePreviewModal, type WireframeSession } from './WireframePreview'
 import { defaultLayoutTargetNodeId, descriptionTextForLayoutCell } from '../../shared/capture/cell-layout'
 import type { CaptureMarker } from '../../shared/capture/marker-schema'
+import { parseWireframeJson, type WireframeDocument } from '../../shared/wireframe/schema'
+import { sampleWireframeDocument } from '../../shared/wireframe/sample'
+import { renderWireframeSvg, WIREFRAME_SVG_HEIGHT, WIREFRAME_SVG_WIDTH } from '../../shared/wireframe/svg'
+import { svgToPngBase64 } from './wireframe-png'
+import { captureDisplaySizeMm } from '../../shared/capture/display-size'
 import {
   appendAssistantText,
   assistantBubbleText,
@@ -148,6 +154,8 @@ export default function App() {
   const [cellImages, setCellImages] = useState<Array<{ cellNodeId: string; labelText: string; name: string; mimeType: string; base64: string }>>([])
   const [numbering, setNumbering] = useState<CaptureNumberingSession | null>(null)
   const [numberingBusy, setNumberingBusy] = useState(false)
+  const [wireframe, setWireframe] = useState<WireframeSession | null>(null)
+  const [wireframeBusy, setWireframeBusy] = useState(false)
   const [currentBytes, setCurrentBytes] = useState('')
   const [inlineEdit, setInlineEdit] = useState<InlineEditState | null>(null)
   const [templates, setTemplates] = useState<PromptTemplate[]>([])
@@ -1032,6 +1040,90 @@ export default function App() {
     }
   }
 
+  async function startWireframe() {
+    if (!index || !doc || doc.kind !== 'hwpx') {
+      setStatus('와이어프레임을 그리려면 편집 가능한 .hwpx 문서를 먼저 여십시오.')
+      return
+    }
+    const target = defaultLayoutTargetNodeId(index, targetNodeId)
+    if (typeof target !== 'string') {
+      setStatus(target.error)
+      return
+    }
+    setWireframeBusy(true)
+    try {
+      const suggested = await window.hanEditor.suggestWireframe({ projectId: project?.id })
+      const parsed = parseWireframeJson(suggested.document)
+      const document: WireframeDocument = parsed.ok ? parsed.document : sampleWireframeDocument()
+      const notice = suggested.ok
+        ? 'AI가 허용 부품 JSON 배치를 제안했습니다. HTML/SVG/스크립트는 실행하지 않고 검증된 배치만 그립니다.'
+        : `${suggested.error ?? 'AI 제안을 쓰지 못했습니다.'} 미리보기에서 가상 배치를 고친 뒤 넣을 수 있습니다.`
+      setWireframe({
+        document,
+        targetNodeId: target,
+        descriptionText: descriptionTextForLayoutCell(index, target),
+        notice
+      })
+    } catch (error) {
+      showError(error, '와이어프레임 미리보기를 열지 못했습니다.')
+    } finally {
+      setWireframeBusy(false)
+    }
+  }
+
+  async function confirmWireframe() {
+    if (!wireframe || !index) return
+    const parsed = parseWireframeJson(wireframe.document)
+    if (!parsed.ok) {
+      setStatus(parsed.error)
+      return
+    }
+    setWireframeBusy(true)
+    try {
+      const existingSvg = renderWireframeSvg(parsed.document.existing)
+      const changedSvg = renderWireframeSvg(parsed.document.changed)
+      const existingPng = await svgToPngBase64(existingSvg, WIREFRAME_SVG_WIDTH, WIREFRAME_SVG_HEIGHT)
+      const changedPng = await svgToPngBase64(changedSvg, WIREFRAME_SVG_WIDTH, WIREFRAME_SVG_HEIGHT)
+      const size = captureDisplaySizeMm(WIREFRAME_SVG_WIDTH, WIREFRAME_SVG_HEIGHT)
+      const res = await window.hanEditor.applyOps([
+        {
+          type: 'insert_image',
+          targetNodeId: wireframe.targetNodeId,
+          imageDataBase64: existingPng,
+          mimeType: 'image/png',
+          widthMm: size.widthMm,
+          heightMm: size.heightMm,
+          wireframe: 'existing'
+        },
+        {
+          type: 'insert_image',
+          targetNodeId: wireframe.targetNodeId,
+          imageDataBase64: changedPng,
+          mimeType: 'image/png',
+          widthMm: size.widthMm,
+          heightMm: size.heightMm,
+          wireframe: 'changed'
+        }
+      ])
+      indexRef.current = res.index
+      setIndex(res.index)
+      setUndoCount(res.undoCount)
+      setRedoCount(res.redoCount)
+      setDirty(true)
+      bumpDocumentRevision()
+      if (proposal || streaming) invalidateStaleAi(streaming ? 'stream' : 'edit')
+      await refreshViewer(res.bytesBase64, true)
+      syncDiff([...(changes ?? []), ...res.changes], true)
+      await refreshCellImages()
+      setWireframe(null)
+      setStatus(`와이어프레임 두 장을 ${wireframe.targetNodeId} 칸에 넣었습니다.`)
+    } catch (error) {
+      showError(error, '와이어프레임을 넣지 못했습니다.')
+    } finally {
+      setWireframeBusy(false)
+    }
+  }
+
   const highlights = useMemo(() => {
     return locateChangeRects(pageLayouts, sectionXmls, index, changes)
       .filter((item) => item.page === page)
@@ -1074,6 +1166,7 @@ export default function App() {
         </button>
         <span className="spacer" />
         <span className="chip">{status}</span>
+        <button onClick={() => void startWireframe()} disabled={!canSaveHwpx || wireframeBusy}>와이어프레임 그리기</button>
         <button onClick={() => setSettingsOpen(true)}>AI 설정</button>
       </div>
       {errorBanner && (
@@ -1208,6 +1301,7 @@ export default function App() {
                 <button onClick={() => void capture()}>화면 캡처</button>
                 <button onClick={() => void pickImage()}>이미지 파일</button>
                 <button onClick={() => void pasteImage()}>클립보드 붙여넣기</button>
+                <button onClick={() => void startWireframe()} disabled={!canSaveHwpx || wireframeBusy}>와이어프레임 그리기</button>
               </div>
               {index && (
                 <label className="field">이미지 삽입 대상
@@ -1631,6 +1725,15 @@ export default function App() {
           onChange={(markers) => setNumbering({ ...numbering, markers })}
           onCancel={() => setNumbering(null)}
           onConfirm={() => void confirmCaptureNumbering()}
+        />
+      )}
+      {wireframe && (
+        <WireframePreviewModal
+          session={wireframe}
+          busy={wireframeBusy}
+          onChange={(document) => setWireframe({ ...wireframe, document })}
+          onCancel={() => setWireframe(null)}
+          onConfirm={() => void confirmWireframe()}
         />
       )}
       {permOpen && (

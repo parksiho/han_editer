@@ -127,3 +127,10 @@ label.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; 
 .capture-marker.selected { outline: 2px solid #fff; }
 .capture-marker-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
 .capture-mismatch { background: #fde8e6; color: #8a1c13; border-radius: 8px; padding: 8px 10px; font-size: 13px; }
+.wireframe-modal { width: min(1080px, 96vw); max-height: 94vh; overflow: auto; }
+.wireframe-preview { overflow: auto; border: 1px solid var(--line); background: #f3f3f3; min-height: 280px; }
+.wireframe-preview img { display: block; width: 100%; max-width: 960px; height: auto; background: #f3f3f3; }
+.wireframe-edit-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+.wireframe-card-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; max-height: 28vh; overflow: auto; }
+.wireframe-card-edit { display: flex; flex-direction: column; gap: 6px; }
+.wireframe-modal .row button.active { background: #17324d; color: white; }

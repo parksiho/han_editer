@@ -47,6 +47,7 @@ const api = {
   renderNumberedCapture: (payload: { base64: string; mimeType: string; markers: Array<{ n: number; x: number; y: number; name: string }> }) =>
     ipcRenderer.invoke('capture:renderNumbered', payload),
   previewCapturePng: (payload: { base64: string; mimeType: string }) => ipcRenderer.invoke('capture:previewPng', payload),
+  suggestWireframe: (payload?: { projectId?: string }) => ipcRenderer.invoke('wireframe:suggest', payload ?? {}),
   capturePermission: () => ipcRenderer.invoke('capture:permission'),
   openCaptureSettings: () => ipcRenderer.invoke('capture:openSettings'),
   captureScreen: () => ipcRenderer.invoke('capture:screen'),
