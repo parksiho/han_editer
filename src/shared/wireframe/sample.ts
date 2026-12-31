@@ -96,7 +96,8 @@ function loginScreen(title: string): WireframeScreen {
           { type: 'input', n: 1, label: '아이디' },
           { type: 'input', n: 2, label: '비밀번호' },
           { type: 'checkbox', label: '아이디 저장', items: ['아이디 저장'] },
-          { type: 'button', n: 3, label: '로그인' }
+          { type: 'button', n: 3, label: '로그인' },
+          { type: 'link', label: '비밀번호 찾기' }
         ]
       }
     ]

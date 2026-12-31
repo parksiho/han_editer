@@ -7,6 +7,7 @@ import {
   type WireframeDocument,
   type WireframeScreen
 } from '../../shared/wireframe/schema'
+import { DEFAULT_WIREFRAME_SIDEBAR, DEFAULT_WIREFRAME_TOPBAR } from '../../shared/wireframe/chrome'
 import { renderWireframeSvg, WIREFRAME_SVG_HEIGHT, WIREFRAME_SVG_WIDTH } from '../../shared/wireframe/svg'
 
 export interface WireframeSession {
@@ -31,7 +32,7 @@ export function WireframePreviewModal({ session, busy, onChange, onCancel, onCon
   const svg = parsed.ok ? renderWireframeSvg(screen) : ''
   const [previewUrl, setPreviewUrl] = useState('')
   const match = useMemo(
-    () => matchMarkersToDescription(wireframeDescriptionMarkers(session.document), session.descriptionText),
+    () => matchMarkersToDescription(wireframeDescriptionMarkers(session.document), session.descriptionText, { checkNames: true }),
     [session.document, session.descriptionText]
   )
 
@@ -75,6 +76,37 @@ export function WireframePreviewModal({ session, busy, onChange, onCancel, onCon
         <label className="field">화면 제목
           <input value={screen.title} onChange={(event) => updateScreen({ ...screen, title: event.target.value })} />
         </label>
+        <div className="row">
+          <label className="field">
+            <input
+              type="checkbox"
+              checked={Boolean(screen.sidebar)}
+              onChange={(event) => {
+                if (event.target.checked) {
+                  updateScreen({ ...screen, sidebar: { ...DEFAULT_WIREFRAME_SIDEBAR, items: [...DEFAULT_WIREFRAME_SIDEBAR.items] } })
+                } else {
+                  const { sidebar: _sidebar, ...rest } = screen
+                  updateScreen(rest)
+                }
+              }}
+            />
+            왼쪽 메뉴
+          </label>
+          <label className="field">
+            <input
+              type="checkbox"
+              checked={Boolean(screen.topBar)}
+              onChange={(event) => {
+                if (event.target.checked) updateScreen({ ...screen, topBar: { ...DEFAULT_WIREFRAME_TOPBAR } })
+                else {
+                  const { topBar: _topBar, ...rest } = screen
+                  updateScreen(rest)
+                }
+              }}
+            />
+            상단 바
+          </label>
+        </div>
         {screen.sidebar && (
           <>
             <div className="wireframe-edit-grid">
@@ -152,7 +184,7 @@ export function WireframePreviewModal({ session, busy, onChange, onCancel, onCon
           ))}
         </div>
         {match.ok ? (
-          <p className="ok-text">주요 항목 설명 번호 줄과 와이어프레임 번호의 개수·순서가 같습니다.</p>
+          <p className="ok-text">주요 항목 설명 번호 줄과 와이어프레임 번호·항목 이름이 맞습니다.</p>
         ) : (
           <div className="capture-mismatch">
             <strong>번호-설명 불일치</strong>

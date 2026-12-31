@@ -1,4 +1,6 @@
 import type { WireframeCard, WireframeField, WireframeScreen } from './schema'
+import { isStandaloneWireframeScreen } from './chrome'
+import { normalizeWireframeScreen } from './normalize'
 
 export const WIREFRAME_SVG_WIDTH = 960
 export const WIREFRAME_SVG_HEIGHT = 640
@@ -138,7 +140,7 @@ function drawTable(card: WireframeCard, x: number, y: number, w: number, h: numb
   const tableY = y + 26
   const tableW = w - 12
   const tableH = h - 32
-  const rowH = Math.max(12, tableH / (rows.length + 1))
+  const rowH = Math.min(24, Math.max(12, tableH / (rows.length + 1)))
   const colW = tableW / headers.length
   const parts = [rect(tableX, tableY, tableW, Math.min(tableH, rowH * (rows.length + 1)), '#fff', '#bdbdbd')]
   headers.forEach((header, index) => {
@@ -190,7 +192,7 @@ function drawField(field: WireframeField, x: number, y: number, w: number, fullB
   const labelX = badge ? x + 22 : x
   const labelW = Math.max(12, safeW - (badge ? 22 : 0))
   if (badge) parts.push(numberBadge(x + 8, y + 8, field.n!))
-  if (field.type !== 'button' && field.type !== 'checkbox') {
+  if (field.type !== 'button' && field.type !== 'checkbox' && field.type !== 'link') {
     parts.push(textEl(labelX, y + 12, clipToWidth(field.label, labelW, 11), { size: 11, weight: '700' }))
   }
   if (field.type === 'input' || field.type === 'select') {
@@ -210,6 +212,12 @@ function drawField(field: WireframeField, x: number, y: number, w: number, fullB
       parts.push(textEl(boxX + 18, iy + 10, clipToWidth(item, Math.max(12, x + safeW - (boxX + 18)), 10), { size: 10 }))
     })
     return { svg: parts.join(''), height: Math.max(20, items.length * 20) }
+  }
+  if (field.type === 'link') {
+    const shown = clipToWidth(field.label, labelW, 11)
+    const textY = y + (badge ? 14 : 12)
+    parts.push(`<text x="${labelX}" y="${textY}" font-family="${FONT}" font-size="11" font-weight="400" fill="#333" text-anchor="start" text-decoration="underline">${escapeSvgText(shown)}</text>`)
+    return { svg: parts.join(''), height: badge ? 22 : 20 }
   }
   const bh = WIREFRAME_INPUT_HEIGHT
   const bw = fullButton ? safeW : Math.min(safeW, 120)
@@ -253,6 +261,7 @@ function formPanelHeight(card: WireframeCard): number {
   for (const field of fields) {
     if (field.type === 'input' || field.type === 'select') height += 18 + WIREFRAME_INPUT_HEIGHT + 12
     else if (field.type === 'checkbox') height += Math.max(20, (field.items ?? [field.label]).length * 20) + 12
+    else if (field.type === 'link') height += (field.n != null ? 22 : 20) + 12
     else height += (field.n != null ? 18 : 0) + WIREFRAME_INPUT_HEIGHT + 12
   }
   return height
@@ -260,7 +269,7 @@ function formPanelHeight(card: WireframeCard): number {
 
 function drawCard(card: WireframeCard, x: number, y: number, w: number, h: number, seed: number): string {
   if (card.type === 'form' || card.type === 'panel') return drawFormPanel(card, x, y, w, { maxH: h })
-  if (card.type === 'input' || card.type === 'button' || card.type === 'select' || card.type === 'checkbox') {
+  if (card.type === 'input' || card.type === 'button' || card.type === 'select' || card.type === 'checkbox' || card.type === 'link') {
     return drawFormPanel({ ...card, type: 'form', fields: [fieldFromCard(card)] }, x, y, Math.min(w, 280), { maxH: h })
   }
   const parts = [rect(x, y, w, h, '#fff', '#8d8d8d')]
@@ -352,17 +361,65 @@ export interface WireframeCardBox {
   h: number
 }
 
+function queryCardHeight(card: WireframeCard, w: number): number {
+  const items = card.items ?? ['조건']
+  const innerW = Math.max(24, w - QUERY_PAD * 2)
+  const firstRowW = Math.max(24, innerW - Math.min(QUERY_BTN_W, innerW) - QUERY_GAP)
+  const rows = queryRowCounts(items.length, firstRowW, innerW).length
+  const rowH = QUERY_LABEL_H + QUERY_INPUT_H + 6
+  return 26 + rows * rowH + 8
+}
+
+function overlapsX(a: WireframeCardBox, b: WireframeCardBox): boolean {
+  return a.x < b.x + b.w && a.x + a.w > b.x
+}
+
+function fitQueryCards(screen: WireframeScreen, boxes: WireframeCardBox[], gridBottom: number): WireframeCardBox[] {
+  const next = boxes.map((box) => ({ ...box }))
+  const queryIndexes = screen.cards.flatMap((card, index) => (card.type === 'query' ? [index] : []))
+  if (queryIndexes.length === 0) return next
+
+  for (const index of queryIndexes) {
+    const contentH = queryCardHeight(screen.cards[index], next[index].w)
+    if (next[index].h > contentH) next[index].h = contentH
+  }
+
+  const involved = new Set<number>()
+  for (const queryIndex of queryIndexes) {
+    involved.add(queryIndex)
+    next.forEach((box, index) => {
+      if (index !== queryIndex && overlapsX(box, next[queryIndex])) involved.add(index)
+    })
+  }
+
+  const order = [...involved].sort((a, b) => next[a].y - next[b].y || next[a].x - next[b].x)
+  const sideBySide = order.some((index, i) => order.slice(i + 1).some((other) => next[index].y < next[other].y + next[other].h && next[other].y < next[index].y + next[index].h))
+  if (!sideBySide) {
+    let cursor = Math.min(...order.map((index) => next[index].y))
+    for (const index of order) {
+      next[index].y = cursor
+      cursor = next[index].y + next[index].h + 6
+    }
+    const last = order[order.length - 1]
+    if (next[last].y + next[last].h < gridBottom) {
+      next[last].h = Math.max(next[last].h, gridBottom - next[last].y)
+    }
+  }
+  return next
+}
+
 export function layoutWireframeCards(screen: WireframeScreen, size?: { width?: number; height?: number }): WireframeCardBox[] {
+  const view = normalizeWireframeScreen(screen)
   const width = size?.width ?? WIREFRAME_SVG_WIDTH
   const height = size?.height ?? WIREFRAME_SVG_HEIGHT
-  const standaloneLogin = !screen.sidebar && !screen.topBar && screen.cards.length === 1 && (screen.cards[0].type === 'form' || screen.cards[0].type === 'panel')
+  const standaloneLogin = !view.sidebar && !view.topBar && isStandaloneWireframeScreen(view) && view.cards.length === 1 && (view.cards[0].type === 'form' || view.cards[0].type === 'panel')
   if (standaloneLogin) {
     const boxW = 280
-    const boxH = formPanelHeight(screen.cards[0])
+    const boxH = formPanelHeight(view.cards[0])
     return [{ x: (width - boxW) / 2, y: (height - boxH) / 2, w: boxW, h: boxH }]
   }
-  const hasSidebar = Boolean(screen.sidebar)
-  const hasTopBar = Boolean(screen.topBar)
+  const hasSidebar = Boolean(view.sidebar)
+  const hasTopBar = Boolean(view.topBar)
   const contentX = hasSidebar ? SIDEBAR_W : 0
   const contentW = width - contentX
   const topH = hasTopBar ? TOPBAR_H : 0
@@ -370,87 +427,80 @@ export function layoutWireframeCards(screen: WireframeScreen, size?: { width?: n
   const gridY = topH + 28
   const gridW = contentW - PAD * 2
   const gridH = height - gridY - PAD
-  const cellW = gridW / screen.grid.cols
-  const cellH = gridH / screen.grid.rows
+  const cellW = gridW / view.grid.cols
+  const cellH = gridH / view.grid.rows
   const gap = 6
-  return screen.cards.map((card) => {
+  const boxes = view.cards.map((card) => {
     const x = gridX + card.col * cellW + gap / 2
     const y = gridY + card.row * cellH + gap / 2
     const w = card.colSpan * cellW - gap
     const h = card.rowSpan * cellH - gap
-    if (card.type === 'input' || card.type === 'button' || card.type === 'select' || card.type === 'checkbox') {
+    if (card.type === 'input' || card.type === 'button' || card.type === 'select' || card.type === 'checkbox' || card.type === 'link') {
       return { x, y, w: Math.min(w, 280), h }
     }
     return { x, y, w, h }
   })
+  return fitQueryCards(view, boxes, gridY + gridH)
 }
 
 export function renderWireframeSvg(screen: WireframeScreen, size?: { width?: number; height?: number }): string {
+  const view = normalizeWireframeScreen(screen)
   const width = size?.width ?? WIREFRAME_SVG_WIDTH
   const height = size?.height ?? WIREFRAME_SVG_HEIGHT
-  const hasSidebar = Boolean(screen.sidebar)
-  const hasTopBar = Boolean(screen.topBar)
+  const hasSidebar = Boolean(view.sidebar)
+  const hasTopBar = Boolean(view.topBar)
   const contentX = hasSidebar ? SIDEBAR_W : 0
   const contentW = width - contentX
   const topH = hasTopBar ? TOPBAR_H : 0
-  const gridX = contentX + PAD
-  const gridY = topH + 28
-  const gridW = contentW - PAD * 2
-  const gridH = height - gridY - PAD
-  const cellW = gridW / screen.grid.cols
-  const cellH = gridH / screen.grid.rows
-  const gap = 6
 
   const parts: string[] = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
     rect(0, 0, width, height, '#f3f3f3', '#f3f3f3', 0)
   ]
 
-  if (screen.sidebar) {
+  if (view.sidebar) {
     parts.push(rect(0, 0, SIDEBAR_W, height, '#e6e6e6', '#cfcfcf'))
     parts.push(rect(8, 10, 28, 28, '#bdbdbd', '#8a8a8a'))
-    parts.push(textEl(42, 28, clip(screen.sidebar.logo, 10), { size: 11, weight: '700' }))
-    parts.push(textEl(12, 56, clip(screen.sidebar.userName, 12), { size: 10, fill: '#444' }))
-    screen.sidebar.items.forEach((item, index) => {
+    parts.push(textEl(42, 28, clip(view.sidebar.logo, 10), { size: 11, weight: '700' }))
+    parts.push(textEl(12, 56, clip(view.sidebar.userName, 12), { size: 10, fill: '#444' }))
+    view.sidebar.items.forEach((item, index) => {
       const iy = 70 + index * 26
-      const selected = index === screen.sidebar!.selected
+      const selected = index === view.sidebar!.selected
       parts.push(rect(8, iy, SIDEBAR_W - 16, 22, selected ? '#cfcfcf' : '#e6e6e6', selected ? '#666' : '#e6e6e6'))
       if (selected) parts.push(`<rect x="8" y="${iy}" width="4" height="22" fill="#222"/>`)
       parts.push(textEl(18, iy + 15, clip(item, 12), { size: 10, weight: selected ? '700' : '400' }))
     })
   }
 
-  if (screen.topBar) {
+  if (view.topBar) {
     parts.push(rect(contentX, 0, contentW, TOPBAR_H, '#fafafa', '#d0d0d0'))
     const chips: string[] = []
-    if (screen.topBar.temperature) chips.push('온도 -')
-    if (screen.topBar.humidity) chips.push('습도 -')
-    if (screen.topBar.time) chips.push('시간 --:--')
+    if (view.topBar.temperature) chips.push('온도 -')
+    if (view.topBar.humidity) chips.push('습도 -')
+    if (view.topBar.time) chips.push('시간 --:--')
     chips.forEach((chip, index) => {
       parts.push(textEl(contentX + 12 + index * 78, 23, chip, { size: 10, fill: '#444' }))
     })
     const alarmX = width - 78
     parts.push(rect(alarmX, 8, 66, 20, '#ddd', '#888'))
-    parts.push(textEl(alarmX + 33, 22, clip(screen.topBar.alarm, 8), { size: 10, anchor: 'middle' }))
+    parts.push(textEl(alarmX + 33, 22, clip(view.topBar.alarm, 8), { size: 10, anchor: 'middle' }))
   }
 
-  const standaloneLogin = !screen.sidebar && !screen.topBar && screen.cards.length === 1 && (screen.cards[0].type === 'form' || screen.cards[0].type === 'panel')
+  const standaloneLogin = !view.sidebar && !view.topBar && isStandaloneWireframeScreen(view) && view.cards.length === 1 && (view.cards[0].type === 'form' || view.cards[0].type === 'panel')
   if (standaloneLogin) {
     parts[1] = rect(0, 0, width, height, '#4a4a4a', '#4a4a4a', 0)
     const boxW = 280
-    const boxH = formPanelHeight(screen.cards[0])
+    const boxH = formPanelHeight(view.cards[0])
     const boxX = (width - boxW) / 2
     const boxY = (height - boxH) / 2
     parts.push(rect(boxX + boxW / 2 - 16, boxY - 36, 32, 32, '#d0d0d0', '#888'))
-    parts.push(drawFormPanel(screen.cards[0], boxX, boxY, boxW, { compact: true, fullButton: true }))
+    parts.push(drawFormPanel(view.cards[0], boxX, boxY, boxW, { compact: true, fullButton: true }))
   } else {
-    parts.push(textEl(contentX + PAD, topH + 20, clip(screen.title, 28), { size: 14, weight: '700' }))
-    screen.cards.forEach((card, index) => {
-      const x = gridX + card.col * cellW + gap / 2
-      const y = gridY + card.row * cellH + gap / 2
-      const w = card.colSpan * cellW - gap
-      const h = card.rowSpan * cellH - gap
-      parts.push(drawCard(card, x, y, w, h, index + 1))
+    parts.push(textEl(contentX + PAD, topH + 20, clip(view.title, 28), { size: 14, weight: '700' }))
+    const boxes = layoutWireframeCards(view, size)
+    view.cards.forEach((card, index) => {
+      const box = boxes[index]
+      parts.push(drawCard(card, box.x, box.y, box.w, box.h, index + 1))
     })
   }
 

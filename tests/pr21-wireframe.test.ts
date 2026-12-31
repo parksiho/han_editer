@@ -323,7 +323,7 @@ describe('wireframe schema, svg, and insert', () => {
     expect(parsed.ok).toBe(true)
     if (!parsed.ok) return
     expect(parsed.document.changed.cards).toHaveLength(1)
-    expect(parsed.document.changed.cards[0].fields?.map((field) => field.label)).toEqual(['아이디', '비밀번호', '아이디 저장', '로그인'])
+    expect(parsed.document.changed.cards[0].fields?.map((field) => field.label)).toEqual(['아이디', '비밀번호', '아이디 저장', '로그인', '비밀번호 찾기'])
     const svg = renderWireframeSvg(parsed.document.changed)
     expect(svg).toContain('아이디')
     expect(svg).toContain('비밀번호')
