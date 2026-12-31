@@ -1,4 +1,5 @@
 import type { WireframeCard, WireframeField, WireframeScreen } from './schema'
+import { isStandaloneWireframeScreen } from './chrome'
 
 export const WIREFRAME_SVG_WIDTH = 960
 export const WIREFRAME_SVG_HEIGHT = 640
@@ -190,7 +191,7 @@ function drawField(field: WireframeField, x: number, y: number, w: number, fullB
   const labelX = badge ? x + 22 : x
   const labelW = Math.max(12, safeW - (badge ? 22 : 0))
   if (badge) parts.push(numberBadge(x + 8, y + 8, field.n!))
-  if (field.type !== 'button' && field.type !== 'checkbox') {
+  if (field.type !== 'button' && field.type !== 'checkbox' && field.type !== 'link') {
     parts.push(textEl(labelX, y + 12, clipToWidth(field.label, labelW, 11), { size: 11, weight: '700' }))
   }
   if (field.type === 'input' || field.type === 'select') {
@@ -210,6 +211,12 @@ function drawField(field: WireframeField, x: number, y: number, w: number, fullB
       parts.push(textEl(boxX + 18, iy + 10, clipToWidth(item, Math.max(12, x + safeW - (boxX + 18)), 10), { size: 10 }))
     })
     return { svg: parts.join(''), height: Math.max(20, items.length * 20) }
+  }
+  if (field.type === 'link') {
+    const shown = clipToWidth(field.label, labelW, 11)
+    const textY = y + (badge ? 14 : 12)
+    parts.push(`<text x="${labelX}" y="${textY}" font-family="${FONT}" font-size="11" font-weight="400" fill="#333" text-anchor="start" text-decoration="underline">${escapeSvgText(shown)}</text>`)
+    return { svg: parts.join(''), height: badge ? 22 : 20 }
   }
   const bh = WIREFRAME_INPUT_HEIGHT
   const bw = fullButton ? safeW : Math.min(safeW, 120)
@@ -253,6 +260,7 @@ function formPanelHeight(card: WireframeCard): number {
   for (const field of fields) {
     if (field.type === 'input' || field.type === 'select') height += 18 + WIREFRAME_INPUT_HEIGHT + 12
     else if (field.type === 'checkbox') height += Math.max(20, (field.items ?? [field.label]).length * 20) + 12
+    else if (field.type === 'link') height += (field.n != null ? 22 : 20) + 12
     else height += (field.n != null ? 18 : 0) + WIREFRAME_INPUT_HEIGHT + 12
   }
   return height
@@ -260,7 +268,7 @@ function formPanelHeight(card: WireframeCard): number {
 
 function drawCard(card: WireframeCard, x: number, y: number, w: number, h: number, seed: number): string {
   if (card.type === 'form' || card.type === 'panel') return drawFormPanel(card, x, y, w, { maxH: h })
-  if (card.type === 'input' || card.type === 'button' || card.type === 'select' || card.type === 'checkbox') {
+  if (card.type === 'input' || card.type === 'button' || card.type === 'select' || card.type === 'checkbox' || card.type === 'link') {
     return drawFormPanel({ ...card, type: 'form', fields: [fieldFromCard(card)] }, x, y, Math.min(w, 280), { maxH: h })
   }
   const parts = [rect(x, y, w, h, '#fff', '#8d8d8d')]
@@ -355,7 +363,7 @@ export interface WireframeCardBox {
 export function layoutWireframeCards(screen: WireframeScreen, size?: { width?: number; height?: number }): WireframeCardBox[] {
   const width = size?.width ?? WIREFRAME_SVG_WIDTH
   const height = size?.height ?? WIREFRAME_SVG_HEIGHT
-  const standaloneLogin = !screen.sidebar && !screen.topBar && screen.cards.length === 1 && (screen.cards[0].type === 'form' || screen.cards[0].type === 'panel')
+  const standaloneLogin = !screen.sidebar && !screen.topBar && isStandaloneWireframeScreen(screen) && screen.cards.length === 1 && (screen.cards[0].type === 'form' || screen.cards[0].type === 'panel')
   if (standaloneLogin) {
     const boxW = 280
     const boxH = formPanelHeight(screen.cards[0])
@@ -378,7 +386,7 @@ export function layoutWireframeCards(screen: WireframeScreen, size?: { width?: n
     const y = gridY + card.row * cellH + gap / 2
     const w = card.colSpan * cellW - gap
     const h = card.rowSpan * cellH - gap
-    if (card.type === 'input' || card.type === 'button' || card.type === 'select' || card.type === 'checkbox') {
+    if (card.type === 'input' || card.type === 'button' || card.type === 'select' || card.type === 'checkbox' || card.type === 'link') {
       return { x, y, w: Math.min(w, 280), h }
     }
     return { x, y, w, h }
@@ -434,7 +442,7 @@ export function renderWireframeSvg(screen: WireframeScreen, size?: { width?: num
     parts.push(textEl(alarmX + 33, 22, clip(screen.topBar.alarm, 8), { size: 10, anchor: 'middle' }))
   }
 
-  const standaloneLogin = !screen.sidebar && !screen.topBar && screen.cards.length === 1 && (screen.cards[0].type === 'form' || screen.cards[0].type === 'panel')
+  const standaloneLogin = !screen.sidebar && !screen.topBar && isStandaloneWireframeScreen(screen) && screen.cards.length === 1 && (screen.cards[0].type === 'form' || screen.cards[0].type === 'panel')
   if (standaloneLogin) {
     parts[1] = rect(0, 0, width, height, '#4a4a4a', '#4a4a4a', 0)
     const boxW = 280

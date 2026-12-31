@@ -9,8 +9,10 @@ import { safeFetch } from '../ai/safe-fetch'
 import { parseWireframeJson, type WireframeDocument } from './schema'
 import { WIREFRAME_JSON_SCHEMA } from './schema-json'
 import { WIREFRAME_SUGGEST_PROMPT } from './prompt'
+import { applyDefaultWireframeChrome } from './chrome'
 
 export const WIREFRAME_MAX_OUTPUT_TOKENS = 8192
+export const WIREFRAME_FALLBACK_OUTPUT_TOKENS = 4096
 export const WIREFRAME_MAX_ATTEMPTS = 3
 export const WIREFRAME_MAX_VALIDATION_RETRIES = 1
 export const WIREFRAME_MAX_TRUNCATION_RETRIES = 1
@@ -45,6 +47,8 @@ interface OnceResult {
 export function sanitizeWireframeValidationFeedback(error: string): string {
   const cleaned = error
     .replace(/<[^>]*>/g, ' ')
+    .replace(/<[^>]*$/g, ' ')
+    .replace(/[<>]/g, ' ')
     .replace(/[\u0000-\u001f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
@@ -86,30 +90,61 @@ async function readJson(response: Response): Promise<Record<string, unknown>> {
   }
 }
 
+export function isWireframeOutputLimitError(status: number, body: string): boolean {
+  if (status !== 400) return false
+  return /num_predict|max_tokens|max_output_tokens|maxOutputTokens|output.?limit|maximum.{0,24}token|too many tokens|context length|token limit|exceed/i.test(body)
+}
+
+async function readErrorText(response: Response): Promise<string> {
+  try {
+    return await response.text()
+  } catch {
+    return ''
+  }
+}
+
 async function completeOllama(settings: AiSettings, messages: ChatMessage[], signal?: AbortSignal): Promise<OnceResult> {
   const model = normalizeOllamaModelName(settings.ollamaModel)
   if (!model) throw new Error('Ollama 모델 이름이 비어 있습니다.')
-  const body = {
+  const endpoint = ollamaEndpoint(validateOllamaBaseUrl(settings.ollamaBaseUrl), '/api/chat')
+  const post = (body: Record<string, unknown>) =>
+    safeFetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify(body)
+    })
+
+  let response = await post({
     model,
     stream: false,
     think: false,
     format: WIREFRAME_JSON_SCHEMA,
     messages,
     options: { num_predict: WIREFRAME_MAX_OUTPUT_TOKENS }
-  }
-  let response = await safeFetch(ollamaEndpoint(validateOllamaBaseUrl(settings.ollamaBaseUrl), '/api/chat'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal,
-    body: JSON.stringify(body)
   })
   if (!response.ok && response.status === 400) {
-    response = await safeFetch(ollamaEndpoint(validateOllamaBaseUrl(settings.ollamaBaseUrl), '/api/chat'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal,
-      body: JSON.stringify({ ...body, format: 'json' })
+    const firstError = await readErrorText(response)
+    const limitHit = isWireframeOutputLimitError(400, firstError)
+    response = await post({
+      model,
+      stream: false,
+      format: 'json',
+      messages,
+      options: { num_predict: limitHit ? WIREFRAME_FALLBACK_OUTPUT_TOKENS : WIREFRAME_MAX_OUTPUT_TOKENS }
     })
+    if (!response.ok && response.status === 400) {
+      const secondError = await readErrorText(response)
+      if (!limitHit && isWireframeOutputLimitError(400, secondError)) {
+        response = await post({
+          model,
+          stream: false,
+          format: 'json',
+          messages,
+          options: { num_predict: WIREFRAME_FALLBACK_OUTPUT_TOKENS }
+        })
+      }
+    }
   }
   if (!response.ok) throw new Error(`Ollama 와이어프레임 요청이 실패했습니다. (${response.status})`)
   const json = await readJson(response)
@@ -118,13 +153,41 @@ async function completeOllama(settings: AiSettings, messages: ChatMessage[], sig
   return { text, truncated: json.done_reason === 'length' }
 }
 
+class WireframeHttpError extends Error {
+  readonly status: number
+  readonly body: string
+  constructor(status: number, body: string) {
+    super(`와이어프레임 요청이 실패했습니다. (${status})`)
+    this.name = 'WireframeHttpError'
+    this.status = status
+    this.body = body
+  }
+}
+
+async function throwIfNotOk(response: Response): Promise<void> {
+  if (response.ok) return
+  throw new WireframeHttpError(response.status, await readErrorText(response))
+}
+
+async function withLowerOutputLimit(run: (maxTokens: number) => Promise<OnceResult>): Promise<OnceResult> {
+  try {
+    return await run(WIREFRAME_MAX_OUTPUT_TOKENS)
+  } catch (error) {
+    if (error instanceof WireframeHttpError && isWireframeOutputLimitError(error.status, error.body)) {
+      return run(WIREFRAME_FALLBACK_OUTPUT_TOKENS)
+    }
+    throw error
+  }
+}
+
 async function completeOpenAiCompat(
   base: string,
   apiKey: string,
   model: string,
   messages: ChatMessage[],
   requireKey: boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  maxTokens = WIREFRAME_MAX_OUTPUT_TOKENS
 ): Promise<OnceResult> {
   if (requireKey && !apiKey) throw new Error('API 키가 설정되지 않았습니다.')
   if (!model.trim()) throw new Error('모델 이름이 설정되지 않았습니다.')
@@ -137,19 +200,19 @@ async function completeOpenAiCompat(
     body: JSON.stringify({
       model,
       stream: false,
-      max_tokens: WIREFRAME_MAX_OUTPUT_TOKENS,
+      max_tokens: maxTokens,
       response_format: { type: 'json_object' },
       messages
     })
   })
-  if (!response.ok) throw new Error(`와이어프레임 요청이 실패했습니다. (${response.status})`)
+  await throwIfNotOk(response)
   const json = await readJson(response)
   const choice = Array.isArray(json.choices) ? (json.choices[0] as { message?: { content?: unknown }; finish_reason?: unknown }) : undefined
   const text = typeof choice?.message?.content === 'string' ? choice.message.content : ''
   return { text, truncated: choice?.finish_reason === 'length' }
 }
 
-async function completeAnthropic(settings: AiSettings, apiKey: string, messages: ChatMessage[], signal?: AbortSignal): Promise<OnceResult> {
+async function completeAnthropic(settings: AiSettings, apiKey: string, messages: ChatMessage[], signal?: AbortSignal, maxTokens = WIREFRAME_MAX_OUTPUT_TOKENS): Promise<OnceResult> {
   if (!apiKey) throw new Error('Anthropic API 키가 설정되지 않았습니다.')
   const response = await safeFetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
@@ -161,12 +224,12 @@ async function completeAnthropic(settings: AiSettings, apiKey: string, messages:
     signal,
     body: JSON.stringify({
       model: settings.anthropicModel,
-      max_tokens: WIREFRAME_MAX_OUTPUT_TOKENS,
+      max_tokens: maxTokens,
       system: messages.find((message) => message.role === 'system')?.content ?? '',
       messages: messages.filter((message) => message.role !== 'system')
     })
   })
-  if (!response.ok) throw new Error(`와이어프레임 요청이 실패했습니다. (${response.status})`)
+  await throwIfNotOk(response)
   const json = await readJson(response)
   const content = Array.isArray(json.content) ? json.content : []
   const text = content
@@ -177,7 +240,7 @@ async function completeAnthropic(settings: AiSettings, apiKey: string, messages:
   return { text, truncated: json.stop_reason === 'max_tokens' }
 }
 
-async function completeGemini(settings: AiSettings, apiKey: string, messages: ChatMessage[], signal?: AbortSignal): Promise<OnceResult> {
+async function completeGemini(settings: AiSettings, apiKey: string, messages: ChatMessage[], signal?: AbortSignal, maxTokens = WIREFRAME_MAX_OUTPUT_TOKENS): Promise<OnceResult> {
   if (!apiKey) throw new Error('Gemini API 키가 설정되지 않았습니다.')
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${settings.geminiModel}:generateContent?key=${encodeURIComponent(apiKey)}`
   const response = await safeFetch(url, {
@@ -190,17 +253,17 @@ async function completeGemini(settings: AiSettings, apiKey: string, messages: Ch
         role: message.role === 'assistant' ? 'model' : 'user',
         parts: [{ text: message.content }]
       })),
-      generationConfig: { maxOutputTokens: WIREFRAME_MAX_OUTPUT_TOKENS, responseMimeType: 'application/json' }
+      generationConfig: { maxOutputTokens: maxTokens, responseMimeType: 'application/json' }
     })
   })
-  if (!response.ok) throw new Error(`와이어프레임 요청이 실패했습니다. (${response.status})`)
+  await throwIfNotOk(response)
   const json = await readJson(response)
   const candidate = Array.isArray(json.candidates) ? (json.candidates[0] as { finishReason?: unknown; content?: { parts?: Array<{ text?: string }> } }) : undefined
   const text = (candidate?.content?.parts ?? []).map((part) => part.text ?? '').join('\n')
   return { text, truncated: candidate?.finishReason === 'MAX_TOKENS' }
 }
 
-async function completeChatGpt(accessToken: string, model: string, messages: ChatMessage[], signal?: AbortSignal): Promise<OnceResult> {
+async function completeChatGpt(accessToken: string, model: string, messages: ChatMessage[], signal?: AbortSignal, maxTokens = WIREFRAME_MAX_OUTPUT_TOKENS): Promise<OnceResult> {
   if (!accessToken) throw new Error('ChatGPT 로그인이 필요합니다.')
   const response = await safeFetch(CHATGPT_RESPONSES_URL, {
     method: 'POST',
@@ -208,11 +271,11 @@ async function completeChatGpt(accessToken: string, model: string, messages: Cha
     signal,
     body: JSON.stringify({
       model,
-      max_output_tokens: WIREFRAME_MAX_OUTPUT_TOKENS,
+      max_output_tokens: maxTokens,
       input: messages.map((message) => ({ role: message.role, content: message.content }))
     })
   })
-  if (!response.ok) throw new Error(`와이어프레임 요청이 실패했습니다. (${response.status})`)
+  await throwIfNotOk(response)
   const json = await readJson(response)
   const text = typeof json.output_text === 'string' ? json.output_text : ''
   const incomplete = json.status === 'incomplete' || json.incomplete_details != null
@@ -226,20 +289,28 @@ async function completeOnce(
   options?: { signal?: AbortSignal; chatgptAccessToken?: string }
 ): Promise<OnceResult> {
   if (settings.provider === 'ollama') return completeOllama(settings, messages, options?.signal)
-  if (settings.provider === 'anthropic') return completeAnthropic(settings, keys.anthropic ?? '', messages, options?.signal)
-  if (settings.provider === 'gemini') return completeGemini(settings, keys.gemini ?? '', messages, options?.signal)
-  if (settings.provider === 'chatgpt') return completeChatGpt(options?.chatgptAccessToken ?? '', settings.chatgptModel, messages, options?.signal)
+  if (settings.provider === 'anthropic') {
+    return withLowerOutputLimit((maxTokens) => completeAnthropic(settings, keys.anthropic ?? '', messages, options?.signal, maxTokens))
+  }
+  if (settings.provider === 'gemini') {
+    return withLowerOutputLimit((maxTokens) => completeGemini(settings, keys.gemini ?? '', messages, options?.signal, maxTokens))
+  }
+  if (settings.provider === 'chatgpt') {
+    return withLowerOutputLimit((maxTokens) => completeChatGpt(options?.chatgptAccessToken ?? '', settings.chatgptModel, messages, options?.signal, maxTokens))
+  }
   if (settings.provider === 'openai-compat') {
-    return completeOpenAiCompat(normalizeOpenAiCompatBaseUrl(settings.customBaseUrl), keys.custom ?? '', settings.customModel, messages, false, options?.signal)
+    return withLowerOutputLimit((maxTokens) =>
+      completeOpenAiCompat(normalizeOpenAiCompatBaseUrl(settings.customBaseUrl), keys.custom ?? '', settings.customModel, messages, false, options?.signal, maxTokens)
+    )
   }
   if (settings.provider === 'openrouter') {
     if (new URL(OPENROUTER_API_BASE).origin !== OPENROUTER_ORIGIN) throw new Error('OpenRouter origin이 https://openrouter.ai 이 아닙니다.')
-    return completeOpenAiCompat(OPENROUTER_API_BASE, keys.openrouter ?? '', settings.openrouterModel, messages, true, options?.signal)
+    return withLowerOutputLimit((maxTokens) => completeOpenAiCompat(OPENROUTER_API_BASE, keys.openrouter ?? '', settings.openrouterModel, messages, true, options?.signal, maxTokens))
   }
   const key = settings.provider === 'xai' ? keys.xai : keys.openai
   const base = settings.provider === 'xai' ? 'https://api.x.ai/v1' : 'https://api.openai.com/v1'
   const model = settings.provider === 'xai' ? settings.xaiModel : settings.openaiModel
-  return completeOpenAiCompat(base, key ?? '', model, messages, true, options?.signal)
+  return withLowerOutputLimit((maxTokens) => completeOpenAiCompat(base, key ?? '', model, messages, true, options?.signal, maxTokens))
 }
 
 function classify(once: OnceResult): { reason: WireframeFailReason; raw: string } | { raw: string; document: WireframeDocument } {
@@ -270,7 +341,7 @@ export async function completeWireframeJson(
       if ('document' in classified) {
         return {
           ok: true,
-          document: classified.document,
+          document: applyDefaultWireframeChrome(classified.document),
           raw: classified.raw,
           attempts: attempt,
           validationRetry: validationRetries > 0

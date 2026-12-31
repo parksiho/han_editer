@@ -1,8 +1,8 @@
 import { containsExecutableMarkup } from '../capture/marker-schema'
 
-export const WIREFRAME_CARD_TYPES = ['kpi', 'table', 'line', 'bar', 'spark', 'progress', 'input', 'button', 'select', 'checkbox', 'query', 'form', 'panel'] as const
+export const WIREFRAME_CARD_TYPES = ['kpi', 'table', 'line', 'bar', 'spark', 'progress', 'input', 'button', 'select', 'checkbox', 'link', 'query', 'form', 'panel'] as const
 export type WireframeCardType = (typeof WIREFRAME_CARD_TYPES)[number]
-export const WIREFRAME_FIELD_TYPES = ['input', 'button', 'select', 'checkbox'] as const
+export const WIREFRAME_FIELD_TYPES = ['input', 'button', 'select', 'checkbox', 'link'] as const
 export type WireframeFieldType = (typeof WIREFRAME_FIELD_TYPES)[number]
 
 export const WIREFRAME_GRID_COLS_MIN = 1
