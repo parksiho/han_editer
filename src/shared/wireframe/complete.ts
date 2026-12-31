@@ -10,6 +10,7 @@ import { parseWireframeJson, type WireframeDocument } from './schema'
 import { WIREFRAME_JSON_SCHEMA } from './schema-json'
 import { WIREFRAME_SUGGEST_PROMPT } from './prompt'
 import { applyDefaultWireframeChrome } from './chrome'
+import { normalizeWireframeDocument } from './normalize'
 
 export const WIREFRAME_MAX_OUTPUT_TOKENS = 8192
 export const WIREFRAME_FALLBACK_OUTPUT_TOKENS = 4096
@@ -357,7 +358,7 @@ export async function completeWireframeJson(
       if ('document' in classified) {
         return {
           ok: true,
-          document: applyDefaultWireframeChrome(classified.document),
+          document: applyDefaultWireframeChrome(normalizeWireframeDocument(classified.document)),
           raw: classified.raw,
           attempts: attempt,
           validationRetry: validationRetries > 0

@@ -17,8 +17,9 @@ import {
 } from '../src/shared/wireframe/complete'
 import { WIREFRAME_SUGGEST_PROMPT } from '../src/shared/wireframe/prompt'
 import { sampleLoginWireframeDocument, sampleWireframeDocument } from '../src/shared/wireframe/sample'
+import { normalizeWireframeDocument, screenHasDuplicateQueryButton } from '../src/shared/wireframe/normalize'
 import { parseWireframeJson, validateWireframeDocument } from '../src/shared/wireframe/schema'
-import { renderWireframeSvg } from '../src/shared/wireframe/svg'
+import { layoutWireframeCards, renderWireframeSvg } from '../src/shared/wireframe/svg'
 import type { WireframeDocument, WireframeScreen } from '../src/shared/wireframe/schema'
 
 function dashboardWithoutChrome(): WireframeDocument {
@@ -111,8 +112,38 @@ describe('wireframe follow-up chrome, link, and retries', () => {
     if (!rejected.ok) expect(rejected.error).toContain('title과 label')
 
     expect(WIREFRAME_SUGGEST_PROMPT).toContain('버튼 카드는 title')
-    expect(WIREFRAME_SUGGEST_PROMPT).toContain('"type":"button","title":"조회"')
+    expect(WIREFRAME_SUGGEST_PROMPT).toContain('조회 버튼은 조회조건 바 안에만')
     expect(WIREFRAME_SUGGEST_PROMPT).toContain('kpi·표·그래프·진행 막대·조회조건 카드가 하나라도 있으면 업무 화면')
+  })
+
+  it('drops a separate query button card, renumbers, and gives leftover height to the table', () => {
+    const screen: WireframeScreen = {
+      title: '로그인 이력 조회',
+      sidebar: { logo: '로고', userName: '사용자명', items: ['대시보드'], selected: 0 },
+      topBar: { temperature: true, humidity: true, time: true, alarm: '알람 0' },
+      grid: { cols: 1, rows: 3 },
+      cards: [
+        { type: 'query', n: 1, title: '조회조건', col: 0, row: 0, colSpan: 1, rowSpan: 2, items: ['기간', '사용자'] },
+        { type: 'button', n: 2, title: '조회', col: 0, row: 2, colSpan: 1, rowSpan: 1 },
+        { type: 'table', n: 3, title: '이력', col: 0, row: 2, colSpan: 1, rowSpan: 1, headers: ['시간'], rows: [['-']] }
+      ]
+    }
+    expect(screenHasDuplicateQueryButton(screen)).toBe(true)
+    const normalized = normalizeWireframeDocument({ existing: screen, changed: screen }).changed
+    expect(screenHasDuplicateQueryButton(normalized)).toBe(false)
+    expect(normalized.cards.map((card) => card.type)).toEqual(['query', 'table'])
+    expect(normalized.cards.map((card) => card.n)).toEqual([1, 2])
+    expect(normalized.cards[0].rowSpan).toBe(1)
+
+    const boxes = layoutWireframeCards(screen)
+    expect(boxes).toHaveLength(2)
+    expect(boxes[0].h).toBeLessThan(120)
+    expect(boxes[1].y).toBeLessThan(boxes[0].y + boxes[0].h + 12)
+    expect(boxes[1].h).toBeGreaterThan(boxes[0].h)
+    const svg = renderWireframeSvg(screen)
+    expect(svg).toContain('조회조건')
+    expect(svg).toContain('이력')
+    expect(svg.match(/>조회</g)?.length).toBe(1)
   })
 
   it('accepts link parts, rejects HTML link labels, and draws underlined text instead of a button', () => {
